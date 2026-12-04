@@ -776,19 +776,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            // 首次冷启动后台补齐内置洛雪音源：至少导入一个或本就无缺失即记为完成，
-            // 全部失败（如离线）不置位，下次冷启动重试；缺的可在设置的内置页签手动补。
-            if (!app.settings.state.first().lxBuiltinImported) {
-                val summary = try {
-                    LxSources.importBuiltinAll()
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Throwable) {
-                    null
-                }
-                if (summary != null && (summary.imported > 0 || summary.failed == 0)) {
-                    app.settings.lxBuiltinImported(true)
-                }
+            LxSources.refreshRanking()
+            LxSources.verifyPending()
+            val candidates = LxSources.hub.state.value.sources
+            if (candidates.isNotEmpty() && !app.settings.state.first().lxCatalogImported) {
+                val result = LxSources.importBuiltinAll(candidates)
+                if (result.imported > 0 || result.existing > 0) app.settings.lxCatalogImported(true)
             }
         }
         viewModelScope.launch {

@@ -65,7 +65,9 @@ internal object LxProtocol {
     fun musicInfo(source: String, song: Song): JsonObject = buildJsonObject {
         put("id", song.id)
         put("songmid", song.songMid(source))
-        put("hash", song.extra["hash"].orEmpty().ifBlank { if (source == "kg") song.id else "" })
+        // 部分脚本用 hash ?? songmid 选取歌曲 ID，空字符串会遮住有效的 songmid。
+        val hash = song.extra["hash"]?.takeIf { it.isNotBlank() } ?: song.id.takeIf { source == "kg" && it.isNotBlank() }
+        if (hash != null) put("hash", hash)
         put("name", song.name)
         put("songname", song.name)
         put("singer", song.artist)
@@ -79,7 +81,7 @@ internal object LxProtocol {
         put("cover", song.cover)
         put("source", source)
         song.extra.forEach { (key, value) ->
-            if (key == "songmid" || key == "hash" || key.endsWith("_hash") || key in MUSIC_ID_EXTRA_KEYS) {
+            if (key.endsWith("_hash") || key in MUSIC_ID_EXTRA_KEYS) {
                 put(key, value)
             }
         }

@@ -7,12 +7,10 @@ import androidx.lifecycle.viewModelScope
 import io.neta.music.MyMusicApp
 import io.neta.music.data.Song
 import io.neta.music.data.lx.LxBuiltinSource
-import io.neta.music.data.lx.LxBuiltinSources
 import io.neta.music.data.lx.LxPlatform
 import io.neta.music.data.lx.LxSourceRecord
 import io.neta.music.data.lx.LxSources
 import io.neta.music.data.lx.LxUpdateNotice
-import io.neta.music.data.lx.MAX_LX_SOURCES
 import io.neta.music.data.lx.MAX_SCRIPT_BYTES
 import io.neta.music.data.lx.decodeUtf8
 import kotlinx.coroutines.CancellationException
@@ -38,6 +36,12 @@ internal class LxSourcesViewModel(application: Application) : AndroidViewModel(a
     val operations = mutableOperations.asStateFlow()
     val notice = mutableNotice.asStateFlow()
     val records = LxSources.records
+    val autoSelect = LxSources.autoSelect
+    val catalog = LxSources.hub.state
+
+    fun refreshCatalog(force: Boolean = false) {
+        viewModelScope.launch { LxSources.refreshRanking(force) }
+    }
 
     init {
         viewModelScope.launch { LxSources.updateNotices.collect { mutableNotice.value = it.firstOrNull() } }
@@ -48,34 +52,17 @@ internal class LxSourcesViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun importBuiltin(source: LxBuiltinSource, onSuccess: () -> Unit = {}) =
-        operate("builtin:${source.name}", "音源已添加", onSuccess, timeoutMs = 600_000) {
-            LxSources.importOnline(source.url)
+        operate("builtin:${source.url}", "音源已添加", onSuccess, timeoutMs = 600_000) {
+            LxSources.importBuiltin(source)
         }
 
     /** 一键补齐内置音源：跳过已添加项，单个失败继续，结束后汇总结果。 */
-    fun importAllBuiltin(onSuccess: () -> Unit = {}) = operate("builtin:all", "", onSuccess, timeoutMs = 900_000) {
-        var imported = 0
-        var failed = 0
-        for (source in LxBuiltinSources.all) {
-            val records = LxSources.records.value
-            if (records.any { it.sourceUrl == source.url }) continue
-            if (records.size >= MAX_LX_SOURCES) break
-            try {
-                LxSources.importOnline(source.url)
-                imported++
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Throwable) {
-                failed++
-            }
-        }
+    fun importAllBuiltin(sources: List<LxBuiltinSource>) = operate("builtin:all", "", timeoutMs = 900_000) {
+        val result = LxSources.importBuiltinAll(sources)
         mutableOperations.update {
-            it.copy(
-                message = if (failed == 0) "已添加 $imported 个内置音源"
-                else "已添加 $imported 个 · $failed 个失败，可稍后重试",
-            )
+            it.copy(message = "已添加 ${result.imported} 个 · 已有 ${result.existing} 个 · 超出上限跳过 ${result.skipped} 个 · 失败 ${result.failed} 个")
         }
-        imported
+        result
     }
 
     fun importLocal(uri: Uri, replaceId: String? = null, onSuccess: () -> Unit) =
@@ -86,6 +73,10 @@ internal class LxSourcesViewModel(application: Application) : AndroidViewModel(a
 
     fun update(record: LxSourceRecord) = operate("update:${record.id}", "音源已更新", timeoutMs = 600_000) {
         LxSources.update(record)
+    }
+
+    fun setAutoSelect(enabled: Boolean) = operate("autoSelection", "") {
+        LxSources.setAutoSelect(enabled)
     }
 
     fun setEnabled(record: LxSourceRecord, enabled: Boolean) = operate("toggle:${record.id}", "") {
@@ -101,13 +92,18 @@ internal class LxSourcesViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun test(record: LxSourceRecord, current: Song?, cookies: Map<String, String>) =
-        operate("test:${record.id}", "") {
+        operate("test:${record.id}", "", timeoutMs = 180_000) {
             val started = System.currentTimeMillis()
-            val song = current?.takeIf { song ->
-                LxPlatform.sourceKey(song.source)?.let { record.capabilities[it]?.actions?.contains("musicUrl") } == true
-            } ?: findTestSong(record, cookies)
-            val result = LxSources.resolveFrom(record, song)
-            val media = LxSources.probeStream(result.stream)
+            val song = LxSources.findTestSong(record, current, cookies)
+            val (result, media) = try {
+                LxSources.testStream(record, song)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val platform = LxPlatform.labels[LxPlatform.sourceKey(song.source)] ?: song.source
+                mutableOperations.update { it.copy(message = "${record.name} 已过滤 · $platform · ${song.title} · ${error.message}") }
+                throw error
+            }
             val elapsed = (System.currentTimeMillis() - started) / 1000.0
             val platform = LxPlatform.labels[LxPlatform.sourceKey(song.source)].orEmpty()
             val quality = result.quality.ifBlank { "默认音质" }
@@ -122,25 +118,8 @@ internal class LxSourcesViewModel(application: Application) : AndroidViewModel(a
     }
     fun clearMessage() { mutableOperations.update { it.copy(message = "") } }
 
-    private suspend fun findTestSong(record: LxSourceRecord, cookies: Map<String, String>): Song {
-        val failures = mutableListOf<String>()
-        for (source in record.capabilities.keys) {
-            val provider = LxPlatform.providerId(source) ?: continue
-            if (record.capabilities[source]?.actions?.contains("musicUrl") != true) continue
-            try {
-                val song = app.repository.searchSongs(provider, cookies[provider].orEmpty(), "晴天")
-                    .firstOrNull { !it.isInvalid && it.id.isNotBlank() }
-                if (song != null) return song
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                failures += error.message.orEmpty()
-            }
-        }
-        throw IllegalStateException(
-            if (failures.isEmpty()) "没有找到测试歌曲，请先播放一首该音源支持平台的歌曲"
-            else "测试歌曲搜索失败，请先播放一首该音源支持平台的歌曲",
-        )
+    fun retryFiltered() = operate("retryFiltered", "复测完成，列表仅显示取流通过的音源", timeoutMs = 1_800_000) {
+        LxSources.verifyPending()
     }
 
     private suspend fun readScript(uri: Uri): String = withContext(Dispatchers.IO) {

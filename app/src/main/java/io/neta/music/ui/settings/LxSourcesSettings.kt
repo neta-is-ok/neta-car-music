@@ -37,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -52,7 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.neta.music.data.lx.LxBuiltinSource
-import io.neta.music.data.lx.LxBuiltinSources
+import io.neta.music.data.lx.LxCatalogState
 import io.neta.music.data.lx.LxPlatform
 import io.neta.music.data.lx.LxSourceRecord
 import io.neta.music.data.lx.LxSources
@@ -93,6 +94,9 @@ internal fun LxSourcesSettingsScreen(
     model: LxSourcesViewModel = viewModel(),
 ) {
     val records by model.records.collectAsState()
+    val autoSelect by model.autoSelect.collectAsState()
+    val catalog by model.catalog.collectAsState()
+    LaunchedEffect(Unit) { model.refreshCatalog() }
     val operations by model.operations.collectAsState()
     val notice by model.notice.collectAsState()
     var importOpen by rememberSaveable { mutableStateOf(false) }
@@ -116,20 +120,20 @@ internal fun LxSourcesSettingsScreen(
                 title = "添加自定义音源",
                 index = 0,
                 count = 1,
-                onClick = if (records.size < MAX_LX_SOURCES) ({ importOpen = true }) else null,
+                onClick = { importOpen = true },
                 icon = Icons.Filled.Add,
                 iconTone = IconTone.Primary,
                 summary = when {
                     records.size >= MAX_LX_SOURCES -> "最多保存 $MAX_LX_SOURCES 个音源"
-                    records.isEmpty() -> "在线地址、本地文件或内置音源"
-                    else -> "在线、本地或内置 · 已添加 ${records.size} 个"
+                    records.isEmpty() -> "查看在线目录中实测可用的音源"
+                    else -> "在线可用目录 · 已添加 ${records.size} 个"
                 },
-                showChevron = records.size < MAX_LX_SOURCES,
+                showChevron = true,
             )
         }
         if (records.isEmpty()) {
             item(key = "empty", contentType = "note") {
-                SettingsNote("还没有自定义音源。可以添加多个落雪脚本，为已有平台增加取流通道，不改变搜索和榜单来源。")
+                SettingsNote("暂无通过本机取流测试的音源。可从内置音源的可用目录添加，或复测目录内的脚本。")
             }
         } else {
             item(key = "sourcesHead", contentType = "sectionHeader") {
@@ -140,6 +144,15 @@ internal fun LxSourcesSettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+            item(key = "selectionMode", contentType = "settingRow") {
+                ListRow(
+                    title = "音源自动排名",
+                    index = 0, count = 1, icon = Icons.Filled.Tune,
+                    summary = operations.errors["autoSelection"] ?: "优先选用实测平台多、支持无损的已添加音源",
+                    onClick = { model.setAutoSelect(!autoSelect) }, showChevron = false,
+                    trailing = { Switch(checked = autoSelect, onCheckedChange = { model.setAutoSelect(it) }) },
+                )
             }
             item(key = "sources", contentType = "sourceList") {
                 SegmentedGroup {
@@ -155,6 +168,7 @@ internal fun LxSourcesSettingsScreen(
                             trailing = {
                                 Switch(
                                     checked = record.enabled,
+                                    enabled = !autoSelect,
                                     onCheckedChange = { model.setEnabled(record, !record.enabled) },
                                     modifier = Modifier.semantics {
                                         contentDescription = "${if (record.enabled) "关闭" else "启用"}${record.name}"
@@ -168,6 +182,12 @@ internal fun LxSourcesSettingsScreen(
             item(key = "sourcesNote", contentType = "note") {
                 SettingsNote("这里只调整统一「洛雪」内部的脚本顺序。全部脚本失败后，按播放与换源设置继续回退；点按音源可测试、更新、排序或删除。")
             }
+        }
+        item(key = "retryFiltered", contentType = "settingRow") {
+            val checking = "retryFiltered" in operations.busy
+            ListRow(title = if (checking) "正在复测…" else "复测已过滤的音源", index = 0, count = 1,
+                icon = Icons.Filled.Refresh, summary = operations.errors["retryFiltered"] ?: "通过后自动加入我的音源",
+                onClick = if (checking) null else model::retryFiltered)
         }
         operations.message.takeIf { it.isNotBlank() }?.let { message ->
             item(key = "message", contentType = "note") {
@@ -186,7 +206,9 @@ internal fun LxSourcesSettingsScreen(
     val selected = records.firstOrNull { it.id == selectedId }
     selected?.let { record ->
         LxSourceDetailSheet(
+            autoSelect = autoSelect,
             record = record,
+            catalog = catalog,
             index = records.indexOfFirst { it.id == record.id },
             count = records.size,
             testing = "test:${record.id}" in operations.busy,
@@ -210,6 +232,8 @@ internal fun LxSourcesSettingsScreen(
     }
     if (importOpen) {
         LxImportSheet(
+            catalog = catalog,
+            onRefresh = model::refreshCatalog,
             busy = "import" in operations.busy,
             error = operations.errors["import"].orEmpty(),
             records = records,
@@ -223,9 +247,9 @@ internal fun LxSourcesSettingsScreen(
                 replaceId = null
                 filePicker.launch(arrayOf("*/*"))
             },
-            onOpenCatalog = { openUri("https://github.com/pdone/lx-music-source") },
+            onOpenCatalog = { openUri("https://zlyon.github.io/lx-hub/") },
             onImportBuiltin = { model.importBuiltin(it) },
-            onImportAllBuiltin = { model.importAllBuiltin() },
+            onImportAllBuiltin = model::importAllBuiltin,
         )
     }
     deleteFor?.let { record ->
@@ -267,7 +291,9 @@ internal fun LxSourcesSettingsScreen(
 
 @Composable
 private fun LxSourceDetailSheet(
+    autoSelect: Boolean,
     record: LxSourceRecord,
+    catalog: LxCatalogState,
     index: Int,
     count: Int,
     testing: Boolean,
@@ -294,7 +320,7 @@ private fun LxSourceDetailSheet(
             }
             SegmentedGroup {
                 ListRow(
-                    title = "支持平台与音质",
+                    title = "脚本声明的平台与音质",
                     index = 0,
                     count = if (record.homepage.isBlank()) 1 else 2,
                     onClick = null,
@@ -313,6 +339,13 @@ private fun LxSourceDetailSheet(
                     )
                 }
             }
+            val entry = catalog.sources.firstOrNull { it.hash == record.scriptHash }
+            val report = when {
+                catalog.generatedAt.isBlank() -> catalog.error.ifBlank { if (catalog.loading) "正在同步目录…" else "暂无目录数据" }
+                entry?.platformReports.isNullOrEmpty() -> "本期没有这份脚本的取歌记录"
+                else -> entry.platformReports.entries.joinToString("\n") { (key, result) -> "${LxPlatform.labels[key]} · $result" }
+            }
+            SettingsNote("LX Hub 取歌测试 ${catalog.generatedAt.take(10)}\n$report")
             Spacer(Modifier.height(12.dp))
             SegmentedGroup {
                 ListRow(
@@ -346,13 +379,14 @@ private fun LxSourceDetailSheet(
                     count = 4,
                     onClick = null,
                     icon = Icons.Filled.SwapVert,
-                    summary = "第 ${index + 1} 位，共 $count 个音源",
+                    summary = if (autoSelect) "自动排名第 ${index + 1} 位 · " +
+                        (if ((entry?.testedPlatforms ?: 0) > 0) "本机通过 · 按目录实测排序" else "本机取流通过") else "第 ${index + 1} 位，共 $count 个音源",
                     showChevron = false,
                     trailing = {
-                        IconButton(onClick = { onMove(-1) }, enabled = index > 0) {
+                        IconButton(onClick = { onMove(-1) }, enabled = !autoSelect && index > 0) {
                             Icon(Icons.Filled.KeyboardArrowUp, "上移${record.name}")
                         }
-                        IconButton(onClick = { onMove(1) }, enabled = index < count - 1) {
+                        IconButton(onClick = { onMove(1) }, enabled = !autoSelect && index < count - 1) {
                             Icon(Icons.Filled.KeyboardArrowDown, "下移${record.name}")
                         }
                     },
@@ -391,6 +425,8 @@ private fun LxSourceDetailSheet(
 
 @Composable
 private fun LxImportSheet(
+    catalog: LxCatalogState,
+    onRefresh: (Boolean) -> Unit,
     busy: Boolean,
     error: String,
     records: List<LxSourceRecord>,
@@ -401,12 +437,12 @@ private fun LxImportSheet(
     onFile: () -> Unit,
     onOpenCatalog: () -> Unit,
     onImportBuiltin: (LxBuiltinSource) -> Unit,
-    onImportAllBuiltin: () -> Unit,
+    onImportAllBuiltin: (List<LxBuiltinSource>) -> Unit,
 ) {
-    var mode by rememberSaveable { mutableStateOf("online") }
+    var mode by rememberSaveable { mutableStateOf("builtin") }
     var url by rememberSaveable { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
-    AdaptiveSheet(onDismiss = onDismiss, title = "添加自定义音源", subtitle = "兼容落雪音乐移动端 JavaScript 脚本") {
+    AdaptiveSheet(onDismiss = onDismiss, title = "添加自定义音源", subtitle = "仅添加在线目录收录且通过本机取流测试的脚本") {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
             ConnectedToggleGroup(
                 options = listOf("online", "local", "builtin"),
@@ -428,7 +464,7 @@ private fun LxImportSheet(
                     trailingIcon = { ScanInputIcons("脚本地址", enabled = !busy, onValueChange = { url = it }) },
                 )
                 TextButton(onClick = onOpenCatalog, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
-                    Text("打开 pdone 音源合集")
+                    Text("查看 LX Hub 取歌测试")
                     Spacer(Modifier.width(4.dp))
                     Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(16.dp))
                 }
@@ -454,7 +490,14 @@ private fun LxImportSheet(
                     } else null,
                 )
             } else {
+                LaunchedEffect(Unit) { onRefresh(false) }
+                val origin = if (catalog.generatedAt.isEmpty()) "LX Hub 在线目录" else "LX Hub · ${catalog.generatedAt.take(10)}"
+                SettingsNote(listOf(origin, catalog.error, if (catalog.loading) "正在同步…" else "").filter { it.isNotBlank() }.joinToString(" · "))
+                TextButton(onClick = { onRefresh(true) }, enabled = !catalog.loading && builtinBusy.isEmpty()) { Text("刷新目录") }
+                TextButton(onClick = onOpenCatalog) { Text("查看 LX Hub 取歌测试") }
+                if (catalog.generatedAt.isNotBlank() && catalog.sources.isEmpty()) SettingsNote("本期目录暂无可用音源")
                 BuiltinSourceList(
+                    sources = catalog.sources,
                     records = records,
                     builtinBusy = builtinBusy,
                     onImportBuiltin = onImportBuiltin,
@@ -477,23 +520,23 @@ private fun LxImportSheet(
 
 @Composable
 private fun BuiltinSourceList(
+    sources: List<LxBuiltinSource>,
     records: List<LxSourceRecord>,
     builtinBusy: Set<String>,
     onImportBuiltin: (LxBuiltinSource) -> Unit,
-    onImportAllBuiltin: () -> Unit,
+    onImportAllBuiltin: (List<LxBuiltinSource>) -> Unit,
 ) {
-    val addedUrls = records.map { it.sourceUrl }.toSet()
     val full = records.size >= MAX_LX_SOURCES
     val importingAll = "builtin:all" in builtinBusy
-    val pending = LxBuiltinSources.all.filter { it.url !in addedUrls }
+    val pending = sources.filterNot { it.isAdded(records) }
     SegmentedGroup {
-        LxBuiltinSources.all.forEachIndexed { index, source ->
-            val added = source.url in addedUrls
-            val busy = "builtin:${source.name}" in builtinBusy
+        sources.forEachIndexed { index, source ->
+            val added = source.isAdded(records)
+            val busy = "builtin:${source.url}" in builtinBusy
             ListRow(
                 title = source.name,
                 index = index,
-                count = LxBuiltinSources.all.size,
+                count = sources.size,
                 onClick = when {
                     added || busy || importingAll || full -> null
                     else -> ({ onImportBuiltin(source) })
@@ -504,7 +547,7 @@ private fun BuiltinSourceList(
                     busy -> "正在下载并验证…"
                     added -> "已添加 · 在“我的音源”中管理"
                     full -> "音源已达上限"
-                    else -> "pdone 合集 · ${source.url.substringBeforeLast('/').substringAfterLast('/')}/${source.url.substringAfterLast('/')}"
+                    else -> source.detail
                 },
                 showChevron = false,
                 trailing = if (busy) {
@@ -515,13 +558,13 @@ private fun BuiltinSourceList(
     }
     if (pending.isNotEmpty() && !full) {
         Button(
-            onClick = onImportAllBuiltin,
+            onClick = { onImportAllBuiltin(sources) },
             enabled = !importingAll && builtinBusy.isEmpty(),
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).tvFocusRing().padding(top = 12.dp),
         ) {
             if (importingAll) LoadingIndicator(Modifier.size(20.dp))
             Text(
-                if (importingAll) "正在添加…" else "全部添加（${pending.size} 个）",
+                if (importingAll) "正在添加…" else "批量添加（最多 ${minOf(pending.size, MAX_LX_SOURCES - records.size)} 个）",
                 Modifier.padding(start = 8.dp),
             )
         }

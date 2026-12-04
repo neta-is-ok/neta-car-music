@@ -82,10 +82,10 @@ android {
             } else null
         }
         debug {
-            // 与正式包同一签名：debug 包能直接覆盖安装正式版，实机排查和模拟器实测不用换包
-            signingConfig = if (hasReleaseKeystore) {
-                signingConfigs.getByName("release")
-            } else null
+            // 有正式密钥时沿用同一签名，其他开发环境使用 Android 默认的调试签名。
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

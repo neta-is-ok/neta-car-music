@@ -26,6 +26,8 @@ data class LxSourceRecord(
     val importedAt: Long = 0,
     val updatedAt: Long = 0,
     val capabilities: Map<String, LxCapability> = emptyMap(),
+    val verifiedHash: String = "",
+    val verifiedQuality: String = "",
 )
 
 data class LxScriptMetadata(

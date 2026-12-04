@@ -14,7 +14,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 
-internal const val MAX_LX_SOURCES = 12
+internal const val MAX_LX_SOURCES = 5
 
 /** 元数据与脚本分开落盘，避免把几百 KB 的 JavaScript 塞进首屏设置快照。 */
 class LxSourceStore(context: Context) {
@@ -22,11 +22,19 @@ class LxSourceStore(context: Context) {
     private val metadataFile = File(directory, "sources.json")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
     private val mutex = Mutex()
-    private val mutableRecords = MutableStateFlow(readRecords())
+    private val preferences = context.getSharedPreferences("lx_selection", Context.MODE_PRIVATE)
+    private val mutableAutoSelect = MutableStateFlow(preferences.getBoolean("auto_top_five", true))
+    val autoSelect = mutableAutoSelect.asStateFlow()
+    @Volatile private var catalog = emptyList<LxBuiltinSource>()
+    private val installed = MutableStateFlow(readRecords())
+    internal fun pending() = installed.value.filter { isListed(it) && !it.isVerified() }
+    private fun isListed(record: LxSourceRecord) = catalog.any { it.matches(record) }
+    private fun LxSourceRecord.isVerified() = scriptHash.isNotBlank() && verifiedHash == scriptHash
+    private val mutableRecords = MutableStateFlow(emptyList<LxSourceRecord>())
     val records: StateFlow<List<LxSourceRecord>> = mutableRecords.asStateFlow()
 
-    fun get(id: String): LxSourceRecord? = mutableRecords.value.firstOrNull { it.id == id }
-    fun findByUrl(url: String): LxSourceRecord? = mutableRecords.value.firstOrNull {
+    fun get(id: String): LxSourceRecord? = installed.value.firstOrNull { it.id == id }
+    fun findByUrl(url: String): LxSourceRecord? = installed.value.firstOrNull {
         it.sourceUrl.isNotBlank() && it.sourceUrl == url
     }
 
@@ -44,9 +52,10 @@ class LxSourceStore(context: Context) {
 
     suspend fun save(record: LxSourceRecord, script: String): LxSourceRecord = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val current = mutableRecords.value
+            val current = installed.value
             require(record.id.isNotBlank() && record.name.isNotBlank()) { "音源信息不完整" }
-            require(record.id in current.map { it.id } || current.size < MAX_LX_SOURCES) {
+            require(isListed(record)) { "此版本不在当前可用目录中，请刷新目录" }
+            require(records.value.any { it.id == record.id } || records.value.size < MAX_LX_SOURCES) {
                 "最多保存 $MAX_LX_SOURCES 个自定义音源"
             }
             require(script.toByteArray(Charsets.UTF_8).size <= MAX_SCRIPT_BYTES) { "脚本超过 2 MB，无法导入" }
@@ -58,15 +67,22 @@ class LxSourceStore(context: Context) {
             writeRecords(updated)
             directory.listFiles()?.filter { it.name.startsWith("${record.id}-") && it.name != target.name }
                 ?.forEach { it.delete() }
-            record
+            mutableRecords.value.first { it.id == record.id }
         }
+    }
+
+    suspend fun recordProbe(record: LxSourceRecord, quality: String?) = update(record.id) { current ->
+        if (current.scriptHash != record.scriptHash) current else current.copy(
+            verifiedHash = if (quality == null) "" else current.scriptHash,
+            verifiedQuality = quality.orEmpty(),
+        )
     }
 
     suspend fun setEnabled(id: String, enabled: Boolean) = update(id) { it.copy(enabled = enabled) }
 
     suspend fun move(id: String, delta: Int) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val current = mutableRecords.value.toMutableList()
+            val current = installed.value.toMutableList()
             val from = current.indexOfFirst { it.id == id }
             if (from < 0) return@withLock
             val to = (from + delta).coerceIn(0, current.lastIndex)
@@ -79,7 +95,7 @@ class LxSourceStore(context: Context) {
 
     suspend fun delete(id: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val current = mutableRecords.value
+            val current = installed.value
             if (current.none { it.id == id }) return@withLock
             writeRecords(current.filterNot { it.id == id })
             directory.listFiles()?.filter { it.name.startsWith("$id-") }?.forEach { it.delete() }
@@ -89,7 +105,7 @@ class LxSourceStore(context: Context) {
     private suspend fun update(id: String, transform: (LxSourceRecord) -> LxSourceRecord) {
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val current = mutableRecords.value
+                val current = installed.value
                 val index = current.indexOfFirst { it.id == id }
                 if (index < 0) return@withLock
                 val updated = current.toMutableList()
@@ -103,12 +119,41 @@ class LxSourceStore(context: Context) {
         val text = AtomicFile(metadataFile).openRead().use { it.readBytes().toString(Charsets.UTF_8) }
         json.decodeFromString<List<LxSourceRecord>>(text)
             .filter { it.id.isNotBlank() && it.name.isNotBlank() }
-            .take(MAX_LX_SOURCES)
     }.getOrDefault(emptyList())
 
-    private fun writeRecords(records: List<LxSourceRecord>) {
-        atomicWrite(metadataFile, json.encodeToString(records).toByteArray(Charsets.UTF_8))
-        mutableRecords.value = records
+    suspend fun applyCatalog(sources: List<LxBuiltinSource>) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            catalog = sources
+            writeRecords(installed.value)
+        }
+    }
+
+    suspend fun setAutoSelect(enabled: Boolean) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            writeRecords(installed.value, automatic = enabled)
+            preferences.edit().putBoolean("auto_top_five", enabled).apply()
+            mutableAutoSelect.value = enabled
+        }
+    }
+
+    /** 仅对本机验证通过的脚本排名，同版本的目录实测提供跨平台音质信息。 */
+    private fun topFive(records: List<LxSourceRecord>): List<LxSourceRecord> {
+        val ranked = records.sortedWith(compareBy<LxSourceRecord> { record ->
+            catalog.indexOfFirst { source -> source.hash == record.scriptHash && source.testedPlatforms > 0 }.takeIf { it >= 0 } ?: Int.MAX_VALUE
+        }.thenByDescending { it.verifiedQuality in setOf("flac", "flac24bit") })
+        return ranked.mapIndexed { index, record -> record.copy(enabled = index < MAX_LX_SOURCES) }
+    }
+
+    private fun writeRecords(records: List<LxSourceRecord>, automatic: Boolean = autoSelect.value) {
+        val (passed, pending) = records.partition { isListed(it) && it.isVerified() }
+        val ordered = if (automatic) topFive(passed) else passed
+        // 旧版超过上限的脚本保留在本地，有空位时按当前顺序递补。
+        val all = ordered + pending
+        if (all != installed.value) {
+            atomicWrite(metadataFile, json.encodeToString(all).toByteArray(Charsets.UTF_8))
+            installed.value = all
+        }
+        mutableRecords.value = ordered.take(MAX_LX_SOURCES)
     }
 
     private fun scriptFile(id: String, hash: String): File {

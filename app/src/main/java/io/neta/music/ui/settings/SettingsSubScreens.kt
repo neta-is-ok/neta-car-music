@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
@@ -622,6 +623,18 @@ internal fun PlaybackSettingsScreen(
                     onChange = actions::setSwcDoubleTapWindowMs,
                 )
             }
+        }
+        item(key = "openPlayerOnPlayHead", contentType = "sectionHeader") { SectionLabel("点歌后打开播放页") }
+        item(key = "openPlayerOnPlaySwitch", contentType = "switch") {
+            SwitchRow(
+                title = "点歌后打开播放页",
+                checked = state.openPlayerOnPlay,
+                onCheckedChange = actions::setOpenPlayerOnPlay,
+                index = 0,
+                count = 1,
+                summary = "点歌起播时自动打开完整播放页；关掉后留在当前列表继续选歌，点播放条再进播放页",
+                icon = Icons.Filled.OpenInFull,
+            )
         }
         item(key = "autoLyricsHead", contentType = "sectionHeader") { SectionLabel("自动进入全屏歌词") }
         item(key = "autoLyricsSwitch", contentType = "switch") {

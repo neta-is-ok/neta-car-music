@@ -248,6 +248,8 @@ data class MusicUiState(
     val autoLyricsIdle: Boolean = false,
     /** 主界面多少秒无操作后自动进歌词页。 */
     val autoLyricsIdleSeconds: Int = 30,
+    /** 应用内点歌起播时要不要顺带打开完整播放页，见 [AppSettings.openPlayerOnPlay]。 */
+    val openPlayerOnPlay: Boolean = true,
     /** 方控右键（媒体下一曲）双击切播放/暂停的总开关，见 [AppSettings.swcDoubleNextEnabled]。 */
     val swcDoubleNextEnabled: Boolean = true,
     /** 方控双击判定间隔（毫秒），左右两个双击共用。 */
@@ -647,6 +649,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             autoPlayContent = settings.autoPlayContent,
             autoLyricsIdle = settings.autoLyricsIdle,
             autoLyricsIdleSeconds = settings.autoLyricsIdleSeconds,
+            openPlayerOnPlay = settings.openPlayerOnPlay,
             swcDoubleNextEnabled = settings.swcDoubleNextEnabled,
             swcDoubleTapWindowMs = settings.swcDoubleTapWindowMs,
             swcDoublePrevRepeatEnabled = settings.swcDoublePrevRepeatEnabled,
@@ -3640,7 +3643,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- playback ----------
 
-    /** [openPlayer] 为 false 时只换队列开播，不弹出播放页（详情页海报视图）。 */
+    /**
+     * 点歌的一个 [openPlayer] 请求要不要真的开播放页：调用方明确说不开的（海报视图的播放键、桌面组件、远控）
+     * 不开；要开的（界面上的点歌）再看「点歌后打开播放页」设置，关着就只播放、留在原来的列表。
+     */
+    private fun wantsPlayerPage(openPlayer: Boolean) = openPlayer && settingsState.value.openPlayerOnPlay
+
+    /** [openPlayer] 为 false 时只换队列开播，不弹出播放页（详情页海报视图）；为 true 时还受「点歌后打开播放页」设置控制。 */
     fun play(song: Song, queue: List<Song> = listOf(song), openPlayer: Boolean = true) {
         // 点击当帧先给加载反馈，再算队列
         val request = beginStart(song, trackId = "")
@@ -3869,7 +3878,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             current = resolvedSong,
             currentTrack = playableTrack,
             currentSource = source,
-            playerOpen = openPlayer || base.value.playerOpen,
+            playerOpen = wantsPlayerPage(openPlayer) || base.value.playerOpen,
             playbackNotice = fallbackNotice,
             error = "",
             deepLink = "",
@@ -6308,7 +6317,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 起播要进歌词页时先过这道闸：界面没起、应用自发的接续（[autoLyricsSuppressUntil]）、
-     * 播放页或海报墙已经盖在主界面上（应用内点歌本来就会开播放页）、没歌在放、设置关了都不算。
+     * 播放页或海报墙已经盖在主界面上、没歌在放、设置关了都不算。
+     * 应用内点歌开着「点歌后打开播放页」时会先开播放页，在这里被挡下；关了那个开关就留在主界面上，照常过闸。
      * 外部点歌链路（远控网页的搜索结果点播）也调它补发信号。
      */
     internal fun maybeAutoLyricsView() {
@@ -6819,6 +6829,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoPlayContent(value: AutoPlayContent) = viewModelScope.launch { app.settings.autoPlayContent(value) }
     fun setAutoLyricsIdle(value: Boolean) = viewModelScope.launch { app.settings.autoLyricsIdle(value) }
     fun setAutoLyricsIdleSeconds(value: Int) = viewModelScope.launch { app.settings.autoLyricsIdleSeconds(value) }
+    fun setOpenPlayerOnPlay(value: Boolean) = viewModelScope.launch { app.settings.openPlayerOnPlay(value) }
     fun setSwcDoubleNextEnabled(value: Boolean) = viewModelScope.launch { app.settings.swcDoubleNextEnabled(value) }
     fun setSwcDoubleTapWindowMs(value: Int) = viewModelScope.launch { app.settings.swcDoubleTapWindowMs(value) }
     fun setSwcDoublePrevRepeat(value: Boolean) = viewModelScope.launch { app.settings.swcDoublePrevRepeat(value) }

@@ -177,6 +177,7 @@ import io.neta.music.ui.theme.FontScale
 import io.neta.music.ui.theme.LayoutMode
 import io.neta.music.ui.theme.LyricsAlignment
 import io.neta.music.ui.theme.SchemeStyle
+import io.neta.music.ui.theme.isNetaCar
 import io.neta.music.ui.theme.isTelevision
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -250,6 +251,10 @@ data class MusicUiState(
     val autoLyricsIdleSeconds: Int = 30,
     /** 应用内点歌起播时要不要顺带打开完整播放页，见 [AppSettings.openPlayerOnPlay]。 */
     val openPlayerOnPlay: Boolean = true,
+    /** 这台设备是不是哪吒车机（[isNetaCar]）：方控这些车机专属的开关只在车机上显示。 */
+    val netaCar: Boolean = false,
+    /** 方控总开关「方向盘按键控制」，见 [AppSettings.swcEnabled]；关掉后播放服务不注册方控接收器。 */
+    val swcEnabled: Boolean = true,
     /** 方控右键（媒体下一曲）双击切播放/暂停的总开关，见 [AppSettings.swcDoubleNextEnabled]。 */
     val swcDoubleNextEnabled: Boolean = true,
     /** 方控双击判定间隔（毫秒），左右两个双击共用。 */
@@ -650,6 +655,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             autoLyricsIdle = settings.autoLyricsIdle,
             autoLyricsIdleSeconds = settings.autoLyricsIdleSeconds,
             openPlayerOnPlay = settings.openPlayerOnPlay,
+            netaCar = isNetaCar,
+            swcEnabled = settings.swcEnabled,
             swcDoubleNextEnabled = settings.swcDoubleNextEnabled,
             swcDoubleTapWindowMs = settings.swcDoubleTapWindowMs,
             swcDoublePrevRepeatEnabled = settings.swcDoublePrevRepeatEnabled,
@@ -6830,6 +6837,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoLyricsIdle(value: Boolean) = viewModelScope.launch { app.settings.autoLyricsIdle(value) }
     fun setAutoLyricsIdleSeconds(value: Int) = viewModelScope.launch { app.settings.autoLyricsIdleSeconds(value) }
     fun setOpenPlayerOnPlay(value: Boolean) = viewModelScope.launch { app.settings.openPlayerOnPlay(value) }
+    fun setSwcEnabled(value: Boolean) = viewModelScope.launch { app.settings.swcEnabled(value) }
     fun setSwcDoubleNextEnabled(value: Boolean) = viewModelScope.launch { app.settings.swcDoubleNextEnabled(value) }
     fun setSwcDoubleTapWindowMs(value: Int) = viewModelScope.launch { app.settings.swcDoubleTapWindowMs(value) }
     fun setSwcDoublePrevRepeat(value: Boolean) = viewModelScope.launch { app.settings.swcDoublePrevRepeat(value) }

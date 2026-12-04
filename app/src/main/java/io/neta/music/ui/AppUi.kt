@@ -320,6 +320,7 @@ class MusicActions(private val model: MusicViewModel) {
     fun setAutoLyricsIdle(value: Boolean) = model.setAutoLyricsIdle(value)
     fun setAutoLyricsIdleSeconds(value: Int) = model.setAutoLyricsIdleSeconds(value)
     fun setOpenPlayerOnPlay(value: Boolean) = model.setOpenPlayerOnPlay(value)
+    fun setSwcEnabled(value: Boolean) = model.setSwcEnabled(value)
     fun setSwcDoubleNextEnabled(value: Boolean) = model.setSwcDoubleNextEnabled(value)
     fun setSwcDoubleTapWindowMs(value: Int) = model.setSwcDoubleTapWindowMs(value)
     fun setSwcDoublePrevRepeat(value: Boolean) = model.setSwcDoublePrevRepeat(value)

@@ -278,6 +278,8 @@ class SettingsStore(private val context: Context) {
     private val autoLyricsIdleSecondsKey = intPreferencesKey("auto_lyrics_idle_seconds")
     /** 应用内点歌（列表、搜索结果、播放全部、听歌模式这些）起播时要不要顺带打开完整播放页。 */
     private val openPlayerOnPlayKey = booleanPreferencesKey("open_player_on_play")
+    // 方控（SWC 广播）总开关：关掉就不注册接收器，单击、双击都不响应
+    private val swcEnabledKey = booleanPreferencesKey("swc_enabled")
     // 方控（SWC 广播）双击：右键双击切播放/暂停（间隔可调），左键双击切循环模式
     private val swcDoubleNextEnabledKey = booleanPreferencesKey("swc_double_next_enabled")
     private val swcDoubleTapWindowMsKey = intPreferencesKey("swc_double_tap_window_ms")
@@ -427,6 +429,7 @@ class SettingsStore(private val context: Context) {
             autoLyricsIdle = values[autoLyricsIdleKey] ?: false,
             autoLyricsIdleSeconds = (values[autoLyricsIdleSecondsKey] ?: 30).coerceIn(15, 120),
             openPlayerOnPlay = values[openPlayerOnPlayKey] ?: true,
+            swcEnabled = values[swcEnabledKey] ?: true,
             swcDoubleNextEnabled = values[swcDoubleNextEnabledKey] ?: true,
             swcDoubleTapWindowMs = (values[swcDoubleTapWindowMsKey] ?: 800)
                 .coerceIn(SWC_DOUBLE_WINDOW_MIN_MS, SWC_DOUBLE_WINDOW_MAX_MS),
@@ -548,6 +551,7 @@ class SettingsStore(private val context: Context) {
     suspend fun autoLyricsIdle(value: Boolean) = context.dataStore.edit { it[autoLyricsIdleKey] = value }
     suspend fun autoLyricsIdleSeconds(value: Int) = context.dataStore.edit { it[autoLyricsIdleSecondsKey] = value.coerceIn(15, 120) }
     suspend fun openPlayerOnPlay(value: Boolean) = context.dataStore.edit { it[openPlayerOnPlayKey] = value }
+    suspend fun swcEnabled(value: Boolean) = context.dataStore.edit { it[swcEnabledKey] = value }
     suspend fun swcDoubleNextEnabled(value: Boolean) = context.dataStore.edit { it[swcDoubleNextEnabledKey] = value }
     suspend fun swcDoubleTapWindowMs(value: Int) = context.dataStore.edit {
         it[swcDoubleTapWindowMsKey] = value.coerceIn(SWC_DOUBLE_WINDOW_MIN_MS, SWC_DOUBLE_WINDOW_MAX_MS)
@@ -895,6 +899,11 @@ data class AppSettings(
      * 点底部播放条才进播放页；海报视图的播放键、桌面组件、远控这些本来就不开播放页的入口不受影响。
      */
     val openPlayerOnPlay: Boolean = true,
+    /**
+     * 方控总开关：关掉后不监听方向盘按键广播，单击、双击都不响应。
+     * 方控广播只有哪吒车机会发，别的设备上播放服务不注册接收器，设置页也不显示这些开关。
+     */
+    val swcEnabled: Boolean = true,
     /**
      * 方控右键（媒体下一曲）双击切播放/暂停：判定间隔内连按两次切换，单击仍切歌但要等间隔过了才执行。
      * 关掉后每次按键立即切歌。

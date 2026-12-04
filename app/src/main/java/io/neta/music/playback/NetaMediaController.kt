@@ -20,8 +20,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import io.neta.music.AppLog
+import io.neta.music.ui.theme.isNetaCar
 
-/** 服务拥有的方控和静音联动；只读系统状态，不申请额外焦点或改变系统静音。 */
+/**
+ * 服务拥有的方控和静音联动；只读系统状态，不申请额外焦点或改变系统静音。
+ * 方控广播和静音键只有哪吒车机才有：别的设备上只保留播放器挂接，什么都不监听。
+ */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class NetaMediaController(private val context: Context, private val handler: Handler) {
     private var player: Player? = null
@@ -30,6 +34,8 @@ internal class NetaMediaController(private val context: Context, private val han
     private var resumePending = false
     private var lastKnownMute: Boolean? = null
     private var playbackObserver: PlaybackObserver? = null
+    /** 方控接收器此刻注册着没有；只跟着「方向盘按键控制」设置走，见 [updateSwc]。 */
+    private var swcRegistered = false
     private var lastNextTapAt = 0L
     private var lastPrevTapAt = 0L
     private var pendingNext: Runnable? = null
@@ -39,7 +45,6 @@ internal class NetaMediaController(private val context: Context, private val han
         private set
     val isPausedForMute: Boolean get() = resumePending
 
-    /** 方控双击设置，由服务从设置流同步；间隔改了只影响下一次按键，等着的单击任务照旧跑完。 */
     var doubleNextEnabled = true
         private set
     var doubleTapWindowMs = 800
@@ -47,13 +52,35 @@ internal class NetaMediaController(private val context: Context, private val han
     var doublePrevRepeatEnabled = true
         private set
 
-    fun updateDoubleTap(nextEnabled: Boolean, windowMs: Int, prevRepeat: Boolean) {
+    /**
+     * 方控设置，由服务从设置流同步。[listening] 是「方向盘按键控制」总开关，接收器的注册跟着它走，
+     * 改了立刻生效，不用重启；服务没起、不是哪吒车机时都不注册。间隔改了只影响下一次按键，等着的单击任务照旧跑完。
+     */
+    fun updateSwc(listening: Boolean, nextEnabled: Boolean, windowMs: Int, prevRepeat: Boolean) {
+        setSwcListening(listening)
         doubleNextEnabled = nextEnabled
         doubleTapWindowMs = windowMs
         doublePrevRepeatEnabled = prevRepeat
         // 关掉开关就不再等第二击，把还挂着的单击任务当场执行，切歌立刻恢复不用等
         if (!nextEnabled) flushPendingNext()
         if (!prevRepeat) flushPendingPrev()
+    }
+
+    private fun setSwcListening(listening: Boolean) {
+        val wanted = listening && started && isNetaCar
+        if (wanted == swcRegistered) return
+        if (wanted) {
+            ContextCompat.registerReceiver(
+                context, receiver, IntentFilter(ACTION_MEDIA_KEY), ContextCompat.RECEIVER_EXPORTED,
+            )
+            AppLog.i("NetaMedia", "方控接收器已注册")
+        } else {
+            context.unregisterReceiver(receiver)
+            // 都不听了，还挂着等第二击的单击也不再执行
+            cancelPendingTaps()
+            AppLog.i("NetaMedia", "方控接收器已注销")
+        }
+        swcRegistered = wanted
     }
 
     private val receiver = object : BroadcastReceiver() {
@@ -103,6 +130,13 @@ internal class NetaMediaController(private val context: Context, private val han
         attach(player)
         if (started) return
         started = true
+        // 方控接收器不在这里注册：等设置流的第一帧，按「方向盘按键控制」开关决定（见 [updateSwc]），
+        // 免得服务刚起、还没读到设置就先监听上
+        if (!isNetaCar) {
+            AppLog.i("NetaMedia", "不是哪吒车机，不启用方控和静音联动")
+            return
+        }
+        AppLog.i("NetaMedia", "哪吒车机，静音联动已启用")
         if (Build.VERSION.SDK_INT >= 26) {
             playbackObserver = PlaybackObserver(context, handler) {
                 val current = this.player ?: return@PlaybackObserver
@@ -113,9 +147,6 @@ internal class NetaMediaController(private val context: Context, private val han
                 }
             }.also { it.start() }
         }
-        ContextCompat.registerReceiver(
-            context, receiver, IntentFilter(ACTION_MEDIA_KEY), ContextCompat.RECEIVER_EXPORTED,
-        )
         // 静音键一个音频区一条（VOLUME_GROUP_MUTE/<zoneId>/<groupId>），且按用户分库：这台车主副屏分用户，
         // 主屏用户只会看到主区键 /0/0（方向盘、主屏面板静音写的），副屏用户只会看到副区键 /1/0（副屏面板
         // 静音写的），正好各管各区；主屏静音静不到副屏的声音，副屏不跟着暂停也是对的。区号多盯几个是为了
@@ -141,14 +172,12 @@ internal class NetaMediaController(private val context: Context, private val han
     }
 
     fun stop() {
-        pendingNext?.let(handler::removeCallbacks)
-        pendingPrev?.let(handler::removeCallbacks)
-        pendingNext = null
-        pendingPrev = null
-        lastNextTapAt = 0
-        lastPrevTapAt = 0
-        if (started) {
+        cancelPendingTaps()
+        if (swcRegistered) {
             context.unregisterReceiver(receiver)
+            swcRegistered = false
+        }
+        if (started && isNetaCar) {
             context.contentResolver.unregisterContentObserver(muteObserver)
             playbackObserver?.stop()
         }
@@ -157,6 +186,15 @@ internal class NetaMediaController(private val context: Context, private val han
         player?.removeListener(listener)
         player = null
         relinquishMedia()
+    }
+
+    private fun cancelPendingTaps() {
+        pendingNext?.let(handler::removeCallbacks)
+        pendingPrev?.let(handler::removeCallbacks)
+        pendingNext = null
+        pendingPrev = null
+        lastNextTapAt = 0
+        lastPrevTapAt = 0
     }
 
     private fun relinquishMedia() {

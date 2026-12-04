@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Contrast
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -589,39 +590,55 @@ internal fun PlaybackSettingsScreen(
                 AutoPlayContentRow(state, actions)
             }
         }
-        item(key = "swcHead", contentType = "sectionHeader") { SectionLabel("方向盘控制") }
-        item(key = "swcNext", contentType = "switch") {
-            SwitchRow(
-                title = "双击方控右键：播放 / 暂停",
-                checked = state.swcDoubleNextEnabled,
-                onCheckedChange = actions::setSwcDoubleNextEnabled,
-                index = 0,
-                count = 2,
-                summary = "判定间隔内连按两次方控右键切换播放/暂停；单击仍是普通切歌，但要等间隔结束才执行",
-                icon = Icons.Filled.PlayArrow,
-            )
-        }
-        item(key = "swcPrev", contentType = "switch") {
-            SwitchRow(
-                title = "双击方控左键：切换循环模式",
-                checked = state.swcDoublePrevRepeatEnabled,
-                onCheckedChange = actions::setSwcDoublePrevRepeat,
-                index = 1,
-                count = 2,
-                summary = "判定间隔内连按两次方控左键，在 顺序播放 → 列表循环 → 单曲循环 间切换；单击行为不变。间隔和上一项共用",
-                icon = Icons.Filled.Repeat,
-            )
-        }
-        if (state.swcDoubleNextEnabled || state.swcDoublePrevRepeatEnabled) {
-            item(key = "swcWindow", contentType = "sizeSlider") {
-                AppearanceSizeSlider(
-                    title = "双击判定间隔",
-                    value = state.swcDoubleTapWindowMs,
-                    range = SWC_DOUBLE_WINDOW_MIN_MS..SWC_DOUBLE_WINDOW_MAX_MS,
-                    step = 100,
-                    unit = " 毫秒",
-                    onChange = actions::setSwcDoubleTapWindowMs,
+        // 方控广播只有哪吒车机会发：别的设备上这段不显示，播放服务里也不注册接收器
+        if (state.netaCar) {
+            item(key = "swcHead", contentType = "sectionHeader") { SectionLabel("方向盘控制") }
+            item(key = "swcMaster", contentType = "switch") {
+                SwitchRow(
+                    title = "方向盘按键控制",
+                    checked = state.swcEnabled,
+                    onCheckedChange = actions::setSwcEnabled,
+                    index = 0,
+                    count = 1,
+                    summary = "接收车机方向盘上的上一曲 / 下一曲 / 播放暂停按键；关掉后本应用不再监听方向盘按键",
+                    icon = Icons.Filled.DirectionsCar,
                 )
+            }
+            if (state.swcEnabled) {
+                item(key = "swcNext", contentType = "switch") {
+                    SwitchRow(
+                        title = "双击方控右键：播放 / 暂停",
+                        checked = state.swcDoubleNextEnabled,
+                        onCheckedChange = actions::setSwcDoubleNextEnabled,
+                        index = 0,
+                        count = 2,
+                        summary = "判定间隔内连按两次方控右键切换播放/暂停；单击仍是普通切歌，但要等间隔结束才执行",
+                        icon = Icons.Filled.PlayArrow,
+                    )
+                }
+                item(key = "swcPrev", contentType = "switch") {
+                    SwitchRow(
+                        title = "双击方控左键：切换循环模式",
+                        checked = state.swcDoublePrevRepeatEnabled,
+                        onCheckedChange = actions::setSwcDoublePrevRepeat,
+                        index = 1,
+                        count = 2,
+                        summary = "判定间隔内连按两次方控左键，在 顺序播放 → 列表循环 → 单曲循环 间切换；单击行为不变。间隔和上一项共用",
+                        icon = Icons.Filled.Repeat,
+                    )
+                }
+                if (state.swcDoubleNextEnabled || state.swcDoublePrevRepeatEnabled) {
+                    item(key = "swcWindow", contentType = "sizeSlider") {
+                        AppearanceSizeSlider(
+                            title = "双击判定间隔",
+                            value = state.swcDoubleTapWindowMs,
+                            range = SWC_DOUBLE_WINDOW_MIN_MS..SWC_DOUBLE_WINDOW_MAX_MS,
+                            step = 100,
+                            unit = " 毫秒",
+                            onChange = actions::setSwcDoubleTapWindowMs,
+                        )
+                    }
+                }
             }
         }
         item(key = "openPlayerOnPlayHead", contentType = "sectionHeader") { SectionLabel("点歌后打开播放页") }

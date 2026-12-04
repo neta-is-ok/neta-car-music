@@ -220,10 +220,11 @@ class PlaybackService : MediaSessionService() {
             app?.carMedia = it
             it.start(primary)
         }
-        // 方控双击的开关和间隔在设置里改，服务里跟着同步
+        // 方控的开关和间隔在设置里改，服务里跟着同步；方控接收器也在这里按总开关注册、注销
         swcSettingsJob = app?.appScope?.launch {
             app.settings.state.collect { settings ->
-                carMedia?.updateDoubleTap(
+                carMedia?.updateSwc(
+                    settings.swcEnabled,
                     settings.swcDoubleNextEnabled,
                     settings.swcDoubleTapWindowMs,
                     settings.swcDoublePrevRepeatEnabled,

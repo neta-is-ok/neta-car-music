@@ -205,9 +205,10 @@ class AppleWidevineDrmCallback(
          * 和 `Decoder failed`（4003）——密钥明明装上了，解码器却拿不到。模拟器是 L3、没有
          * 安全解码器，所以一直复现不了。
          */
-        val SECURE_IF_AVAILABLE_PROVIDER: ExoMediaDrm.Provider = object : ExoMediaDrm.Provider {
-            override fun acquireExoMediaDrm(uuid: UUID): ExoMediaDrm =
-                SecurePreferringMediaDrm(FrameworkMediaDrm.newInstance(uuid))
+        val SECURE_IF_AVAILABLE_PROVIDER = ExoMediaDrm.Provider { uuid ->
+            // 系统无法初始化 Widevine 时，默认工厂会返回占位实现，由播放器报告播放错误。
+            val drm = FrameworkMediaDrm.DEFAULT_PROVIDER.acquireExoMediaDrm(uuid)
+            if (drm is FrameworkMediaDrm) SecurePreferringMediaDrm(drm) else drm
         }
 
         /** 设备上有没有能解 [mimeType] 的安全解码器（fMP4 + Widevine L1 的音频要靠它）。 */

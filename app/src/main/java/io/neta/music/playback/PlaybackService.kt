@@ -4,13 +4,18 @@ import io.neta.music.AppLog
 import io.neta.music.data.native.MHubTls
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -57,6 +62,7 @@ import kotlinx.coroutines.launch
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
+    private val audioReports = java.util.WeakHashMap<ExoPlayer, MutableList<PlaybackAudioFormat>>()
     private var session: MediaSession? = null
     private var equalizer: EqualizerController? = null
     private var player: ExoPlayer? = null
@@ -115,9 +121,13 @@ class PlaybackService : MediaSessionService() {
         // 主机的地址交给 OkHttp，别的源照旧走系统默认那套。见 MHubTls。
         // 最外面再包一层 B 站 CDN 的防盗链：ExoPlayer 默认那把 UA 会被 *.bilivideo.com 403，
         // 取流拿到的地址自己放不出来。见 BilibiliCdnFactory。
+        val defaultPlaybackSource = DefaultDataSource.Factory(
+            this,
+            DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true),
+        )
         val upstream = BilibiliCdnFactory(
             fallback = MHubTls.RoutingFactory(
-                fallback = app?.cloud?.routing(DefaultDataSource.Factory(this)) ?: DefaultDataSource.Factory(this),
+                fallback = app?.cloud?.routing(defaultPlaybackSource) ?: defaultPlaybackSource,
             )
         )
         val baseFactory = DefaultMediaSourceFactory(
@@ -266,6 +276,22 @@ class PlaybackService : MediaSessionService() {
         created.setShuffleOrder(QueueShuffleOrder())
         created.addListener(object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
+                if (events.containsAny(
+                        Player.EVENT_MEDIA_ITEM_TRANSITION,
+                        Player.EVENT_TIMELINE_CHANGED,
+                        Player.EVENT_PLAYBACK_STATE_CHANGED,
+                        Player.EVENT_PLAYER_ERROR,
+                    )) {
+                    if (created.playbackState == Player.STATE_IDLE ||
+                        created.playbackState == Player.STATE_ENDED ||
+                        created.playerError != null
+                    ) {
+                        audioReports.remove(created)
+                    }
+                    if (created === this@PlaybackService.player) {
+                        publishPlaybackAudio(created)
+                    }
+                }
                 if (created === this@PlaybackService.player && events.containsAny(
                         Player.EVENT_IS_PLAYING_CHANGED,
                         Player.EVENT_MEDIA_ITEM_TRANSITION,
@@ -290,6 +316,28 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         })
+        created.addAnalyticsListener(object : AnalyticsListener {
+            private val window = Timeline.Window()
+
+            override fun onAudioInputFormatChanged(
+                eventTime: AnalyticsListener.EventTime,
+                format: Format,
+                decoderReuseEvaluation: DecoderReuseEvaluation?,
+            ) {
+                if (eventTime.mediaPeriodId == null ||
+                    eventTime.windowIndex !in 0 until eventTime.timeline.windowCount
+                ) return
+                val item = eventTime.timeline.getWindow(eventTime.windowIndex, window).mediaItem
+                val url = item.localConfiguration?.uri?.toString() ?: return
+                val bitrate = format.averageBitrate.takeIf { it > 0 } ?: format.peakBitrate
+                val reports = audioReports.getOrPut(created) { mutableListOf() }
+                reports.removeAll { it.matches(item) }
+                // 自动切歌可能先报下一首的输入格式，再切会话的当前歌曲。
+                if (bitrate > 0) reports += PlaybackAudioFormat(item.mediaId, url, bitrate)
+                if (reports.size > 2) reports.removeAt(0)
+                if (created === player) publishPlaybackAudio(created)
+            }
+        })
         app?.rhythmAnalyzer?.let { analyzer ->
             created.addListener(object : Player.Listener {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -308,10 +356,16 @@ class PlaybackService : MediaSessionService() {
         return created
     }
 
+    private fun publishPlaybackAudio(current: ExoPlayer) {
+        val item = current.currentMediaItem
+        PlaybackAudioStatus.current.value = audioReports[current]?.lastOrNull { it.matches(item) }
+    }
+
     /** 交叉淡化结束：会话整体换到新播放器，音效、睡眠定时和律动分析跟着换过去。 */
     private fun promoteTo(next: ExoPlayer, slot: Int) {
         val previous = player
         player = next
+        publishPlaybackAudio(next)
         next.setAudioAttributes(MEDIA_ATTRIBUTES, true)
         val sessionPlayer = SessionMetadataPlayer(next, metadataFavorites)
         metadataPlayer = sessionPlayer
@@ -321,7 +375,10 @@ class PlaybackService : MediaSessionService() {
         (application as? MyMusicApp)?.rhythmAnalyzer?.useSource(slot)
         equalizer?.let { controller -> attachEqualizer(next, controller) }
         (application as? MyMusicApp)?.sleepTimer?.attach(next)
-        previous?.release()
+        previous?.let {
+            audioReports.remove(it)
+            it.release()
+        }
         PlaybackBroadcast.logPlaying(next)
     }
 
@@ -435,6 +492,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlaybackAudioStatus.current.value = null
+        audioReports.clear()
         handler.removeCallbacks(foregroundGuard)
         metadataJob?.cancel()
         metadataJob = null

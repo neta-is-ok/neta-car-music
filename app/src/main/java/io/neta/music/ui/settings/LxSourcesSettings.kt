@@ -1,5 +1,7 @@
 package io.neta.music.ui.settings
 
+import android.content.ActivityNotFoundException
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
@@ -96,17 +98,31 @@ internal fun LxSourcesSettingsScreen(
     val operations by model.operations.collectAsState()
     val notice by model.notice.collectAsState()
     var importOpen by rememberSaveable { mutableStateOf(false) }
+    var importMode by rememberSaveable { mutableStateOf("online") }
     var selectedId by remember { mutableStateOf<String?>(null) }
-    var replaceId by remember { mutableStateOf<String?>(null) }
+    var replaceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var filePickerUnavailable by rememberSaveable { mutableStateOf(false) }
     var deleteFor by remember { mutableStateOf<LxSourceRecord?>(null) }
     val openUri = rememberOpenUri()
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val target = replaceId
+        replaceId = null
         if (uri != null) {
-            val target = replaceId
             model.importLocal(uri, target) {
                 importOpen = false
-                replaceId = null
             }
+        }
+    }
+    fun pickScript(target: String?) {
+        replaceId = target
+        try {
+            filePicker.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            replaceId = null
+            filePickerUnavailable = true
+        } catch (_: SecurityException) {
+            replaceId = null
+            filePickerUnavailable = true
         }
     }
 
@@ -116,7 +132,10 @@ internal fun LxSourcesSettingsScreen(
                 title = "添加自定义音源",
                 index = 0,
                 count = 1,
-                onClick = if (records.size < MAX_LX_SOURCES) ({ importOpen = true }) else null,
+                onClick = if (records.size < MAX_LX_SOURCES) ({
+                    importMode = "online"
+                    importOpen = true
+                }) else null,
                 icon = Icons.Filled.Add,
                 iconTone = IconTone.Primary,
                 summary = when {
@@ -199,10 +218,7 @@ internal fun LxSourcesSettingsScreen(
             onDismiss = { selectedId = null },
             onTest = { model.test(record, state.current, state.cookies) },
             onUpdate = { model.update(record) },
-            onReplace = {
-                replaceId = record.id
-                filePicker.launch(arrayOf("*/*"))
-            },
+            onReplace = { pickScript(record.id) },
             onMove = { model.move(record, it) },
             onDelete = { deleteFor = record },
             onOpenHomepage = { if (record.homepage.isNotBlank()) openUri(record.homepage) },
@@ -210,6 +226,8 @@ internal fun LxSourcesSettingsScreen(
     }
     if (importOpen) {
         LxImportSheet(
+            mode = importMode,
+            onModeChange = { importMode = it },
             busy = "import" in operations.busy,
             error = operations.errors["import"].orEmpty(),
             records = records,
@@ -219,13 +237,28 @@ internal fun LxSourcesSettingsScreen(
                 if ("import" !in operations.busy && operations.busy.none { it.startsWith("builtin:") }) importOpen = false
             },
             onImport = { url -> model.importOnline(url) { importOpen = false } },
-            onFile = {
-                replaceId = null
-                filePicker.launch(arrayOf("*/*"))
-            },
+            onFile = { pickScript(null) },
             onOpenCatalog = { openUri("https://github.com/pdone/lx-music-source") },
             onImportBuiltin = { model.importBuiltin(it) },
             onImportAllBuiltin = { model.importAllBuiltin() },
+        )
+    }
+    if (filePickerUnavailable) {
+        AlertDialog(
+            onDismissRequest = { filePickerUnavailable = false },
+            title = { Text("无法打开文件选择器") },
+            text = { Text("可以用在线地址添加脚本。已有脚本会保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    filePickerUnavailable = false
+                    selectedId = null
+                    importMode = "online"
+                    importOpen = true
+                }) { Text("在线添加") }
+            },
+            dismissButton = {
+                TextButton(onClick = { filePickerUnavailable = false }) { Text("返回") }
+            },
         )
     }
     deleteFor?.let { record ->
@@ -391,6 +424,8 @@ private fun LxSourceDetailSheet(
 
 @Composable
 private fun LxImportSheet(
+    mode: String,
+    onModeChange: (String) -> Unit,
     busy: Boolean,
     error: String,
     records: List<LxSourceRecord>,
@@ -403,7 +438,6 @@ private fun LxImportSheet(
     onImportBuiltin: (LxBuiltinSource) -> Unit,
     onImportAllBuiltin: () -> Unit,
 ) {
-    var mode by rememberSaveable { mutableStateOf("online") }
     var url by rememberSaveable { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
     AdaptiveSheet(onDismiss = onDismiss, title = "添加自定义音源", subtitle = "兼容落雪音乐移动端 JavaScript 脚本") {
@@ -411,7 +445,7 @@ private fun LxImportSheet(
             ConnectedToggleGroup(
                 options = listOf("online", "local", "builtin"),
                 selected = mode,
-                onSelect = { mode = it },
+                onSelect = onModeChange,
                 label = { if (it == "online") "在线地址" else if (it == "local") "本地文件" else "内置音源" },
                 modifier = Modifier.fillMaxWidth(),
             )

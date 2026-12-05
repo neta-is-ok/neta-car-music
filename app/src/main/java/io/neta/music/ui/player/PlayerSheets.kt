@@ -33,6 +33,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
@@ -41,6 +43,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -50,6 +54,7 @@ import io.neta.music.playback.SleepTimerState
 import io.neta.music.ui.MusicActions
 import io.neta.music.ui.MusicUiState
 import io.neta.music.ui.components.AdaptiveSheet
+import io.neta.music.ui.components.LocalAppWindow
 import io.neta.music.ui.local.LocalSongBadge
 import io.neta.music.ui.local.LocalUnplayableSheets
 import io.neta.music.ui.local.localSubtitle
@@ -95,6 +100,8 @@ fun QueueSheet(state: MusicUiState, actions: MusicActions, onDismiss: () -> Unit
     val currentIndex = state.queue.indexOfFirst { it.key == state.current?.key }
     val queueKeys = remember(state.queue) { distinctKeys(state.queue) { it.key } }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 1).coerceAtLeast(0))
+    val queueFocus = remember { FocusRequester() }
+    val shuffleFocus = remember { FocusRequester() }
     // 本地歌标出会放哪份（本机 / 云端副本 / 平台版本）；哪里都放不了的点了打开“只在 X 上”面板
     val localCopies = rememberLocalCopies()
     val unplayable = rememberLocalUnplayableHost()
@@ -103,6 +110,13 @@ fun QueueSheet(state: MusicUiState, actions: MusicActions, onDismiss: () -> Unit
         title = "播放队列",
         subtitle = if (state.queue.isEmpty()) "队列是空的" else "${state.queue.size} 首 · 正在播放第 ${currentIndex + 1} 首",
     ) {
+        if (LocalAppWindow.current.isTv) {
+            LaunchedEffect(list) {
+                withFrameNanos { }
+                val focused = currentIndex >= 0 && runCatching { queueFocus.requestFocus() }.getOrDefault(false)
+                if (!focused) runCatching { shuffleFocus.requestFocus() }
+            }
+        }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -113,7 +127,8 @@ fun QueueSheet(state: MusicUiState, actions: MusicActions, onDismiss: () -> Unit
             // 随机开没开看填充色（读屏读状态），文字不跟着变长
             FilledTonalButton(
                 onClick = { actions.transport("shuffle") },
-                modifier = Modifier.tvFocusRing().semantics { stateDescription = if (state.shuffle) "已开" else "已关" },
+                modifier = Modifier.focusRequester(shuffleFocus).tvFocusRing()
+                    .semantics { stateDescription = if (state.shuffle) "已开" else "已关" },
                 colors = if (state.shuffle) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
                 contentPadding = QueueModePadding,
             ) {
@@ -173,6 +188,7 @@ fun QueueSheet(state: MusicUiState, actions: MusicActions, onDismiss: () -> Unit
                     title = song.title,
                     subtitle = if (local != null) localSubtitle(song, local) else song.artist,
                     cover = song.cover,
+                    modifier = if (playing) Modifier.focusRequester(queueFocus) else Modifier,
                     index = index,
                     count = state.queue.size,
                     onClick = { if (!unplayable.intercept(song, local)) actions.playQueueIndex(index) },

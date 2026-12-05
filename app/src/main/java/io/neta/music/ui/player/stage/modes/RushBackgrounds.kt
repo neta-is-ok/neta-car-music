@@ -23,12 +23,13 @@ package io.neta.music.ui.player.stage.modes
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.neta.music.ui.player.loadBackdropCover
+import io.neta.music.ui.player.loadBlurredRushCover
 import io.neta.music.ui.player.stage.LyricStageContext
 import io.neta.music.ui.player.stage.StageAudio
 import io.neta.music.ui.player.stage.StageClock
@@ -78,15 +80,22 @@ internal fun RushBackground(ctx: LyricStageContext, look: RushLook, colors: Rush
     }
 }
 
-/**
- * 封面：和流光背景同一张 24px 小图（同一个缓存键，通常已经在内存里），铺满后模糊 80dp（Android 12 起；
- * 更早的版本只靠小图放大的柔化），上面盖一层 50% 的底色，歌词才看得清。
- */
+/** 封面铺满后模糊，再叠底色保证歌词可读。Android 11 使用提前生成的软件模糊小图。 */
 @Composable
 private fun RushCoverBackground(url: String, background: State<Color>, modifier: Modifier) {
     val context = LocalContext.current
-    val image by produceState<ImageBitmap?>(null, url) { value = loadBackdropCover(context, url) }
-    Box(modifier.drawBehind { drawRect(background.value) }) {
+    BoxWithConstraints(modifier.drawBehind { drawRect(background.value) }) {
+        val hardware = Build.VERSION.SDK_INT >= 31
+        val extent = minOf(maxWidth, maxHeight)
+        val blurPercent = if (hardware || extent.value <= 0f) 0 else
+            ((RUSH_COVER_BLUR / extent) * 100f).roundToInt().coerceIn(1, 50)
+        val image = key(url, blurPercent) {
+            val cover by produceState<ImageBitmap?>(null) {
+                value = if (hardware) loadBackdropCover(context, url)
+                else loadBlurredRushCover(context, url, blurPercent)
+            }
+            cover
+        }
         image?.let { art ->
             Spacer(
                 Modifier

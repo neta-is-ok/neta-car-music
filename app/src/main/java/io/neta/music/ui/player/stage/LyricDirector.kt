@@ -104,6 +104,7 @@ internal fun rememberLyricDirector(
     // 随机、按速度的结论；null 表示还没定（按速度时没测出速度），保持正在显示的
     var auto by remember(key, prefs.auto) { mutableStateOf<String?>(null) }
     var measuring by remember(key, prefs.auto) { mutableStateOf(false) }
+    var randomSongStart by remember(key) { mutableStateOf(prefs.auto == LyricAutoSwitch.Random) }
     LaunchedEffect(key, prefs.auto, prefs.tempoRules) {
         when (prefs.auto) {
             LyricAutoSwitch.Fixed -> auto = null
@@ -136,18 +137,24 @@ internal fun rememberLyricDirector(
         LyricAutoSwitch.Fixed -> prefs.visualizer
         else -> auto
     }
-    val immediate = pinned != null || manual != null || prefs.auto == LyricAutoSwitch.Fixed
+    val immediate = pinned != null || manual != null || prefs.auto == LyricAutoSwitch.Fixed ||
+        (prefs.auto == LyricAutoSwitch.Random && randomSongStart)
     if (director.shown == null) director.shown = wanted ?: prefs.visualizer
 
     val lines = remember(lyrics) { stageLines(lyrics) }
     val waiting by rememberUpdatedState(lyricsLoading)
-    LaunchedEffect(wanted, immediate, lines) {
-        if (wanted == null || wanted == director.shown) return@LaunchedEffect
+    LaunchedEffect(key, wanted, immediate, lines) {
+        if (wanted == null) return@LaunchedEffect
+        if (wanted == director.shown) {
+            randomSongStart = false
+            return@LaunchedEffect
+        }
         if (!immediate) {
             // 歌词还在解析时 lines 是上一首的，等解析完再判断
             snapshotFlow { !waiting && canSwitchAt(lines, position.value) }.first { it }
         }
         director.shown = wanted
+        randomSongStart = false
     }
     return director
 }

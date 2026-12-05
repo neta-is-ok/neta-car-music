@@ -1,5 +1,11 @@
 package io.neta.music.data.native
 
+import io.neta.music.data.NetworkIo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
 import android.net.Uri
 import io.neta.music.AppLog
 import io.neta.music.data.AlbumDetail
@@ -1115,7 +1121,7 @@ class SodaProvider : BaseNativeProvider(SODA_INFO) {
         headers.forEach { (key, value) -> builder.header(key, value) }
         if (cookie.isNotBlank()) builder.header("Cookie", cookie)
         val call = SODA_RAW_CLIENT.newCall(builder.build())
-        continuation.invokeOnCancellation { call.cancel() }
+        continuation.invokeOnCancellation { NetworkIo.cancel(call) }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (continuation.isActive) continuation.resumeWithException(e)
@@ -1891,50 +1897,54 @@ class SodaProvider : BaseNativeProvider(SODA_INFO) {
     // 加密流：下载后本地解密，播放器拿到的就是明文文件
     // ---------------------------------------------------------------------
 
-    private suspend fun decryptToCache(trackId: String, info: DownloadInfo, workDir: File): String {
+    private val cacheWriteLocks = List(16) { Mutex() }
+
+    private suspend fun decryptToCache(trackId: String, info: DownloadInfo, workDir: File): String = withContext(Dispatchers.IO) {
         val dir = File(workDir, SODA_CACHE_DIR).apply { mkdirs() }
         val format = info.format.trim().lowercase(Locale.ROOT)
         val extension = format.filter { it.isLetterOrDigit() }.ifEmpty { "m4a" }
         val marker = if (info.preview) "preview-" else ""
         val name = "soda-$trackId-$marker${info.size}-${info.bitrate}.$extension"
         val file = File(dir, name)
-        if (file.isFile && file.length() > 0) {
-            file.setLastModified(System.currentTimeMillis())
-            return Uri.fromFile(file).toString()
-        }
-
-        // 无损整曲几十 MB，180 秒的总超时一次下不完：加密字节先落 .part，断了接着要
-        val downloaded = SodaResumableDownloader(SODA_STREAM_CLIENT, SODA_USER_AGENT).download(
-            url = info.url,
-            target = file,
-            // 密钥指纹：换签名 / 换档后旧字节解不开，必须重下
-            keyFingerprint = NativeCrypto.md5Hex(info.playAuth),
-        )
-        if (downloaded.bytes.isEmpty()) throw IllegalStateException("soda 音频下载为空")
-        if (downloaded.report.resumedFrom > 0) {
-            AppLog.i(TAG, "续传生效 trackId=$trackId 接上=${downloaded.report.resumedFrom}B " +
-                "本次=${downloaded.report.transferred}B 共=${downloaded.report.onDisk}B")
-        }
-        // 解密直接写文件：明文不再整份驻留内存（密文 + 副本 + 明文三份同时在堆里会 OOM）
-        val tmp = File(dir, "$name.tmp")
-        try {
-            tmp.outputStream().buffered(DECRYPT_BUFFER_BYTES).use { out ->
-                SodaDecrypt.decryptAudioTo(downloaded.bytes, info.playAuth, out)
+        cacheWriteLocks[(file.absolutePath.hashCode() and Int.MAX_VALUE) % cacheWriteLocks.size].withLock {
+            if (file.isFile && file.length() > 0) {
+                file.setLastModified(System.currentTimeMillis())
+                return@withLock Uri.fromFile(file).toString()
             }
-        } catch (error: Exception) {
-            tmp.delete()
-            throw error
+
+            // 无损整曲几十 MB，180 秒的总超时一次下不完：加密字节先落 .part，断了接着要
+            val downloaded = SodaResumableDownloader(SODA_STREAM_CLIENT, SODA_USER_AGENT).download(
+                url = info.url,
+                target = file,
+                // 密钥指纹：换签名 / 换档后旧字节解不开，必须重下
+                keyFingerprint = NativeCrypto.md5Hex(info.playAuth),
+            )
+            if (downloaded.bytes.isEmpty()) throw IllegalStateException("soda 音频下载为空")
+            if (downloaded.report.resumedFrom > 0) {
+                AppLog.i(TAG, "续传生效 trackId=$trackId 接上=${downloaded.report.resumedFrom}B " +
+                    "本次=${downloaded.report.transferred}B 共=${downloaded.report.onDisk}B")
+            }
+            // 解密直接写文件：明文不再整份驻留内存（密文 + 副本 + 明文三份同时在堆里会 OOM）
+            val tmp = File(dir, "$name.tmp")
+            try {
+                tmp.outputStream().buffered(DECRYPT_BUFFER_BYTES).use { out ->
+                    SodaDecrypt.decryptAudioTo(downloaded.bytes, info.playAuth, out)
+                }
+            } catch (error: Exception) {
+                tmp.delete()
+                throw error
+            }
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                throw IllegalStateException("soda 缓存写入失败")
+            }
+            pruneCache(dir)
+            Uri.fromFile(file).toString()
         }
-        if (!tmp.renameTo(file)) {
-            tmp.delete()
-            throw IllegalStateException("soda 缓存写入失败")
-        }
-        pruneCache(dir)
-        return Uri.fromFile(file).toString()
     }
 
     private fun pruneCache(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") && !it.name.endsWith(".part.meta") } ?: return
         if (files.size <= SODA_CACHE_FILE_LIMIT) return
         files.sortedBy { it.lastModified() }
             .take(files.size - SODA_CACHE_FILE_LIMIT)

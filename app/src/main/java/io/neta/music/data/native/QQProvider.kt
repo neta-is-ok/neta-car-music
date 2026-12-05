@@ -172,6 +172,16 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
         candidates: List<QQQualityCandidate>,
     ): Map<String, String> {
         val filenames = candidates.map { qqQualityFilename(songMid, it) }
+        val musicUin = cookieValue(cookie, "qm_str_musicid").removePrefix("o").trimStart('0')
+        val uin = sequenceOf(musicUin, normalizeQqUin(cookie))
+            .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) } ?: "0"
+        val musicKey = firstNonEmpty(
+            cookieValue(cookie, "qm_keyst"),
+            cookieValue(cookie, "qqmusic_key"),
+            cookieValue(cookie, "musickey"),
+            cookieValue(cookie, "music_key"),
+        )
+        val gtk = if (uin == "0" || musicKey.isBlank()) 5381 else gtk33(musicKey)
         val body = buildJsonObject {
             putJsonObject("comm") {
                 put("cv", 4747474)
@@ -182,7 +192,10 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
                 put("notice", 0)
                 put("platform", "yqq.json")
                 put("needNewCode", 1)
-                put("uin", 0)
+                put("chid", "0")
+                put("uin", uin)
+                put("g_tk", gtk)
+                put("g_tk_new_20200303", gtk)
             }
             putJsonObject("req_1") {
                 put("module", "music.vkey.GetVkey")
@@ -191,9 +204,8 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
                     put("guid", randomGuid())
                     putJsonArray("songmid") { filenames.forEach { add(JsonPrimitive(songMid)) } }
                     putJsonArray("songtype") { filenames.forEach { add(JsonPrimitive(0)) } }
-                    put("uin", "0")
-                    put("loginflag", 1)
-                    put("platform", "20")
+                    put("uin", uin)
+                    put("ctx", 0)
                     putJsonArray("filename") { filenames.forEach { add(JsonPrimitive(it)) } }
                 }
             }
@@ -201,10 +213,10 @@ class QQProvider : BaseNativeProvider(QQ_INFO) {
         val response = NativeHttp.postJson(
             QQ_MUSICU_API,
             body.toString(),
-            headers = mapOf("Referer" to QQ_DOWNLOAD_REFERER),
+            headers = mapOf("Referer" to "https://y.qq.com/", "Origin" to "https://y.qq.com"),
             cookie = cookie,
             randomIp = true,
-            userAgent = QQ_USER_AGENT,
+            userAgent = QQ_CHROME_USER_AGENT,
         )
         val parsed = json.decodeFromString<QQVkeyResponse>(response.body)
         if (parsed.req1.code != 0) {

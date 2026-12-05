@@ -424,6 +424,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     /** 交叉淡化：已经提前解析过的下一首（下标 + 曲目 id），同一首不重复解析。 */
     private var prefetchIndex = -1
     private var prefetchKey = ""
+    private var prefetchQueue: List<Song>? = null
+    private var prefetchJob: Job? = null
     /** 上一次解析的时间：失败后隔几秒再试，别每轮进度都重来一遍。 */
     private var prefetchAt = 0L
     /** 已经交给离线分析的下一首，别每 100ms 重复请求。 */
@@ -3026,6 +3028,32 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun decodeEntrySong(entry: PlaylistEntryEntity): Song? =
         runCatching { json.decodeFromString<Song>(entry.payload) }.getOrNull()
 
+    internal suspend fun searchOwnPlaylists(query: String): List<io.neta.music.ui.search.PlaylistSongHit> =
+        withContext(Dispatchers.IO) {
+            val keyword = query.trim()
+            if (keyword.isEmpty()) return@withContext emptyList()
+            val hits = linkedMapOf<String, Pair<Song, MutableSet<String>>>()
+            fun include(song: Song, playlist: String) {
+                if (listOf(song.title, song.artist, song.album).none { it.contains(keyword, ignoreCase = true) }) return
+                hits.getOrPut(song.key) { song to linkedSetOf() }.second.add(playlist)
+            }
+            for (saved in app.database.dao().songsOnce("favorite")) {
+                ensureActive()
+                runCatching { saved.song(json) }.getOrNull()?.let { include(it, "收藏") }
+            }
+            val playlists = libraryDao.playlistsOnce().filter { it.deletedAt == null }.sortedBy { it.createdAt }
+            if (playlists.isNotEmpty()) {
+                val entriesByPlaylist = libraryDao.allEntriesOnce().groupBy { it.playlistId }
+                for (playlist in playlists) {
+                    for (entry in entriesByPlaylist[playlist.id].orEmpty().sortedBy { it.position }) {
+                        ensureActive()
+                        decodeEntrySong(entry)?.let { include(it, playlist.name) }
+                    }
+                }
+            }
+            hits.values.map { (song, names) -> io.neta.music.ui.search.PlaylistSongHit(song, names.toList()) }
+        }
+
     private fun providerLabel(providerId: String): String =
         app.repository.providerInfo(providerId)?.name ?: providerId
 
@@ -4451,6 +4479,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearQueue() {
         dormant = null
+        prefetchJob?.cancel()
+        prefetchQueue = null
         resolvedSources.clear()
         controller?.clearMediaItems()
         controller?.stop()
@@ -5429,13 +5459,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (duration - position <= 0) return
         val queue = base.value.queue
         // 当前这首也要分析：接法是两首歌一起挑的，只有下一首的结果挑不出切拍。队列里的那份才有地址。
-        val current = queue.getOrNull(player.currentMediaItemIndex)
+        val currentIndex = player.currentMediaItemIndex
+        val current = queue.getOrNull(currentIndex)
         if (current != null && current.url.isNotBlank() && current.key != analysisCurrentRequested) {
             analysisCurrentRequested = current.key
             app.automixAnalyzer.request(current)
         }
         val nextIndex = player.nextMediaItemIndex
-        if (nextIndex == C.INDEX_UNSET || nextIndex == player.currentMediaItemIndex) return
+        if (nextIndex == C.INDEX_UNSET || nextIndex == currentIndex || nextIndex >= player.mediaItemCount) return
         val song = queue.getOrNull(nextIndex) ?: return
         if (song.url.isNotBlank()) {
             // 切歌前先分析：下一首整个开头放的时候就能拿到，不用等歌尾
@@ -5445,33 +5476,50 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val track = base.value.canonicalQueue.getOrNull(nextIndex) ?: return
+        val canonicalQueue = base.value.canonicalQueue
+        val track = canonicalQueue.getOrNull(nextIndex) ?: return
+        val originalItem = player.getMediaItemAt(nextIndex)
+        val pinnedProvider = pinnedProviders[track.id]
         val now = android.os.SystemClock.elapsedRealtime()
-        if (prefetchIndex == nextIndex && prefetchKey == track.id && now - prefetchAt < PREFETCH_RETRY_MS) return
+        if (prefetchQueue === queue && prefetchIndex == nextIndex && prefetchKey == track.id &&
+            (prefetchJob?.isActive == true || now - prefetchAt < PREFETCH_RETRY_MS)
+        ) return
+        prefetchJob?.cancel()
+        prefetchQueue = queue
         prefetchIndex = nextIndex
         prefetchKey = track.id
         prefetchAt = now
         AppLog.i("Crossfade", "提前解析下一首 index=$nextIndex ${track.title}")
-        viewModelScope.launch {
+        prefetchJob = viewModelScope.launch {
             val local = localFileFor(track)
             val resolved: Song
+            val resolvedSource: TrackSource
             var resolvedTrack = track
             if (local != null) {
                 resolved = local.first.song.copy(url = local.second)
+                resolvedSource = local.first
             } else {
-                val result = resolvePlayable(track, pinnedProviders[track.id])
+                val result = resolvePlayable(track, pinnedProvider)
                 val ready = result.resolution as? Resolution.Ready ?: return@launch
                 resolved = ready.source.song.copy(url = ready.url)
+                resolvedSource = ready.source
                 resolvedTrack = result.track
             }
             val playerNow = controller ?: return@launch
-            // 解析期间队列变了或已经切走：别把别的歌覆盖掉
-            if (playerNow.nextMediaItemIndex != nextIndex) return@launch
-            if (base.value.queue.getOrNull(nextIndex)?.key != song.key) return@launch
-            playerNow.replaceMediaItem(nextIndex, replacementMediaItem(playerNow.getMediaItemAt(nextIndex), resolved))
+            if (playerNow !== player ||
+                playerNow.currentMediaItemIndex != currentIndex ||
+                playerNow.nextMediaItemIndex != nextIndex ||
+                base.value.queue !== queue ||
+                base.value.canonicalQueue !== canonicalQueue ||
+                pinnedProviders[track.id] != pinnedProvider ||
+                nextIndex >= playerNow.mediaItemCount ||
+                playerNow.getMediaItemAt(nextIndex) != originalItem
+            ) return@launch
+            resolvedSources[resolvedTrack.id] = resolvedSource
+            playerNow.replaceMediaItem(nextIndex, replacementMediaItem(originalItem, resolved))
             base.value = base.value.copy(
-                queue = base.value.queue.mapIndexed { i, queued -> if (i == nextIndex) resolved else queued },
-                canonicalQueue = base.value.canonicalQueue.mapIndexed { i, queued -> if (i == nextIndex) resolvedTrack else queued },
+                queue = queue.mapIndexed { i, queued -> if (i == nextIndex) resolved else queued },
+                canonicalQueue = canonicalQueue.mapIndexed { i, queued -> if (i == nextIndex) resolvedTrack else queued },
             )
             analysisRequested = resolved.key
             app.automixAnalyzer.request(resolved)

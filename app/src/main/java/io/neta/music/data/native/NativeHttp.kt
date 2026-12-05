@@ -1,5 +1,7 @@
 package io.neta.music.data.native
 
+import io.neta.music.data.NetworkIo
+
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import okhttp3.Call
@@ -256,7 +258,7 @@ object NativeHttp {
                     "cookies=${describeRequestCookiesForLog(request)}"
             )
             val call = clientFor(request, followRedirects, cookieJar).newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
+            continuation.invokeOnCancellation { NetworkIo.cancel(call) }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, error: IOException) {
                     diagnostic?.invoke("network failure type=${error.javaClass.simpleName} cancelled=${call.isCanceled()}")

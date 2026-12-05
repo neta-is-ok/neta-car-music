@@ -73,6 +73,7 @@ import io.neta.music.ui.theme.LocalAppearance
 import io.neta.music.ui.theme.LocalSeedColor
 import io.neta.music.ui.theme.coverColorCacheKey
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -534,6 +535,62 @@ internal suspend fun loadBackdropCover(context: Context, url: String): ImageBitm
     val request = ImageRequest.Builder(context).data(url).size(BACKDROP_COVER_PX).memoryCacheKey("$url#backdrop").build()
     val result = SingletonImageLoader.get(context).execute(request) as? SuccessResult ?: return null
     return result.image.toBitmap().asImageBitmap()
+}
+
+private val blurredCoverCache = LruCache<Pair<String, Int>, ImageBitmap>(12)
+
+/** 在绘制前模糊小图。三次可分离盒式模糊近似高斯。 */
+internal suspend fun loadBlurredRushCover(context: Context, url: String, blurPercent: Int): ImageBitmap? {
+    if (url.isBlank()) return null
+    val cacheKey = url to blurPercent
+    blurredCoverCache.get(cacheKey)?.let { return it }
+    val request = ImageRequest.Builder(context)
+        .data(url)
+        .size(COLOR_SAMPLE_PX)
+        .allowHardware(false)
+        .memoryCacheKey(coverColorCacheKey(url))
+        .build()
+    val result = SingletonImageLoader.get(context).execute(request) as? SuccessResult ?: return null
+    return withContext(Dispatchers.Default) {
+        val bitmap = result.image.toBitmap()
+        val width = bitmap.width
+        val height = bitmap.height
+        val radius = (minOf(width, height) * blurPercent / 200).coerceAtLeast(1)
+        val pixels = IntArray(width * height)
+        val transposed = IntArray(pixels.size)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        repeat(3) {
+            ensureActive()
+            blurRowsIntoColumns(pixels, transposed, width, height, radius)
+            blurRowsIntoColumns(transposed, pixels, height, width, radius)
+        }
+        ensureActive()
+        android.graphics.Bitmap.createBitmap(pixels, width, height, android.graphics.Bitmap.Config.ARGB_8888)
+            .asImageBitmap().also { blurredCoverCache.put(cacheKey, it) }
+    }
+}
+
+private fun blurRowsIntoColumns(input: IntArray, output: IntArray, width: Int, height: Int, radius: Int) {
+    val samples = radius * 2 + 1
+    for (y in 0 until height) {
+        val row = y * width
+        for (x in 0 until width) {
+            var alpha = 0
+            var red = 0
+            var green = 0
+            var blue = 0
+            for (offset in -radius..radius) {
+                val pixel = input[row + (x + offset).coerceIn(0, width - 1)]
+                alpha += pixel ushr 24
+                red += (pixel ushr 16) and 255
+                green += (pixel ushr 8) and 255
+                blue += pixel and 255
+            }
+            output[x * height + y] = android.graphics.Color.argb(
+                alpha / samples, red / samples, green / samples, blue / samples,
+            )
+        }
+    }
 }
 
 internal val blobColorCache = LruCache<String, List<Color>>(32)

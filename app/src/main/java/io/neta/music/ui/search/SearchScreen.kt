@@ -2,6 +2,8 @@
 
 package io.neta.music.ui.search
 
+import androidx.activity.compose.BackHandler
+
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.PredictiveBackHandler
@@ -246,6 +248,7 @@ private class SearchCtx(
     val removeHistory: (String) -> Unit,
     val clearHistory: () -> Unit,
     val openActions: (CanonicalTrack) -> Unit,
+    val openOwnPlaylists: (() -> Unit)?,
 ) {
     val landing: Boolean get() = submittedQuery.value.isBlank()
     val hasQuery: Boolean get() = submittedQuery.value.isNotBlank()
@@ -272,6 +275,7 @@ private fun buildSearchCtx(
     removeHistory: (String) -> Unit,
     clearHistory: () -> Unit,
     openActions: (CanonicalTrack) -> Unit,
+    openOwnPlaylists: (() -> Unit)? = null,
 ): SearchCtx = SearchCtx(
     query = derivedStateOf { searchState.value.query },
     submittedQuery = derivedStateOf { searchState.value.submittedQuery },
@@ -301,6 +305,7 @@ private fun buildSearchCtx(
     removeHistory = removeHistory,
     clearHistory = clearHistory,
     openActions = openActions,
+    openOwnPlaylists = openOwnPlaylists,
 )
 
 /**
@@ -325,6 +330,7 @@ fun SearchScreen(
     val snackbar = LocalAppSnackbar.current
     val scope = rememberCoroutineScope()
     val editing = rememberSaveable { mutableStateOf(false) }
+    var ownPlaylists by rememberSaveable { mutableStateOf(false) }
     val actionTrack = remember { mutableStateOf<CanonicalTrack?>(null) }
     val showHome = search.landing || editing.value
 
@@ -375,6 +381,12 @@ fun SearchScreen(
             removeHistory = { item -> undoable("已删除“$item”") { actions.removeHistory(item) } },
             clearHistory = { undoable("已清除搜索记录") { actions.clearHistory() } },
             openActions = { actionTrack.value = it },
+            openOwnPlaylists = {
+                focusManagerState.value.clearFocus()
+                keyboardState.value?.hide()
+                editing.value = false
+                ownPlaylists = true
+            },
         )
     }
     val onEdit: (Boolean) -> Unit = remember(editing) { { editing.value = it } }
@@ -408,6 +420,7 @@ fun SearchScreen(
     LaunchedEffect(widgetRequest) {
         val request = widgetRequest ?: return@LaunchedEffect
         onWidgetRequestHandled()
+        ownPlaylists = false
         when (request) {
             SearchRequest.Focus -> focusSignal++
             SearchRequest.Recognize -> onRecognize?.invoke()
@@ -416,7 +429,7 @@ fun SearchScreen(
 
     // 编辑态返回：手势过程中首页内容跟手淡出上移，松手才收起编辑、回到结果
     var editingBack by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = editing.value && !ctx.landing) { events ->
+    PredictiveBackHandler(enabled = !ownPlaylists && editing.value && !ctx.landing) { events ->
         try {
             events.collect { event -> editingBack = event.progress }
             editing.value = false
@@ -439,7 +452,17 @@ fun SearchScreen(
                 translationY = -16.dp.toPx() * editingBack
             },
     ) {
-        if (window.isTv) {
+        if (ownPlaylists) {
+            BackHandler { ownPlaylists = false }
+            OwnPlaylistSearch(
+                initialQuery = search.query,
+                state = state,
+                favorites = favorites,
+                playlists = playlists,
+                actions = actions,
+                onBack = { ownPlaylists = false },
+            )
+        } else if (window.isTv) {
             TvSearch(ctx, showHome, onEdit = onEdit)
         } else {
             TouchSearch(ctx, showHome, editing.value, onEdit = onEdit, onRecognize = onRecognize, focusSignal = focusSignal)
@@ -612,7 +635,7 @@ private fun TouchSearch(
 }
 
 @Composable
-private fun SearchField(
+internal fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
     onSubmit: () -> Unit,
@@ -623,6 +646,7 @@ private fun SearchField(
     onVoiceResult: ((String) -> Unit)? = null,
     onRecognize: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    placeholder: String = "歌曲、歌单、专辑、歌手，或粘贴链接",
 ) {
     val tv = LocalAppWindow.current.isTv
     var focused by remember { mutableStateOf(false) }
@@ -664,7 +688,7 @@ private fun SearchField(
                 Box {
                     if (value.isEmpty()) {
                         Text(
-                            "歌曲、歌单、专辑、歌手，或粘贴链接",
+                            placeholder,
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -695,13 +719,18 @@ private fun SearchField(
 
 @Composable
 private fun KindToggle(ctx: SearchCtx, modifier: Modifier = Modifier) {
-    ConnectedToggleGroup(
-        options = SearchKinds,
-        selected = ctx.kind.value,
-        onSelect = ctx.actions::setSearchKind,
-        label = { it.label },
-        modifier = modifier,
-    )
+    Column(modifier) {
+        ConnectedToggleGroup(
+            options = SearchKinds,
+            selected = ctx.kind.value,
+            onSelect = ctx.actions::setSearchKind,
+            label = { it.label },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ctx.openOwnPlaylists?.let { open ->
+            TextButton(onClick = open, modifier = Modifier.tvFocusRing()) { Text("我的歌单") }
+        }
+    }
 }
 
 @Composable

@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -53,14 +54,22 @@ import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.MultiContentMeasurePolicy
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -70,6 +79,7 @@ import io.neta.music.data.Song
 import io.neta.music.playback.SleepTimerState
 import io.neta.music.ui.LyricLine
 import io.neta.music.ui.MusicActions
+import io.neta.music.ui.artist.artistNameRanges
 import io.neta.music.ui.ParsedLyrics
 import io.neta.music.ui.components.LocalAppWindow
 import io.neta.music.ui.components.WavySeekBar
@@ -335,6 +345,13 @@ private fun PhoneMeta(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val fade = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+        val activeArtistSong by rememberUpdatedState(song.takeUnless { blocked })
+        val viewConfiguration = LocalViewConfiguration.current
+        val artistViewConfiguration = remember(viewConfiguration) {
+            object : ViewConfiguration by viewConfiguration {
+                override val minimumTouchTargetSize = DpSize.Zero
+            }
+        }
         AnimatedContent(
             targetState = song,
             modifier = Modifier.weight(1f),
@@ -360,14 +377,30 @@ private fun PhoneMeta(
                         TextAutoSize.StepBased(minFontSize = 22.sp, maxFontSize = 30.sp, stepSize = 2.sp)
                     },
                 )
-                Text(
-                    shown.artist,
-                    Modifier.padding(top = 2.dp),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val artistText = remember(shown, activeArtistSong, actions) {
+                    buildAnnotatedString {
+                        append(shown.artist)
+                        if (shown.isLive || shown != activeArtistSong) return@buildAnnotatedString
+                        val highlight = SpanStyle(textDecoration = TextDecoration.Underline)
+                        val styles = TextLinkStyles(focusedStyle = highlight, pressedStyle = highlight)
+                        artistNameRanges(shown.artist).forEach { range ->
+                            val name = shown.artist.substring(range)
+                            addLink(LinkAnnotation.Clickable(name, styles) {
+                                if (shown == activeArtistSong) actions.openArtistByName(name, shown)
+                            }, range.first, range.last + 1)
+                        }
+                    }
+                }
+                CompositionLocalProvider(LocalViewConfiguration provides artistViewConfiguration) {
+                    Text(
+                        artistText,
+                        Modifier.padding(top = 2.dp),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         // 空闲时收藏和其他控件一起淡出，歌名留着

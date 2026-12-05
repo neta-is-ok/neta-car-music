@@ -96,26 +96,31 @@ internal class LxScriptEngine(
         }
     }
 
+    private val requestLock = Any()
+
     suspend fun musicUrl(source: String, quality: String?, song: io.neta.music.data.Song): String {
-        check(initialized.isCompleted && !closing.get()) { "音源脚本尚未就绪" }
         val requestKey = "my_${UUID.randomUUID()}"
         val result = CompletableDeferred<String>()
-        scriptRequests[requestKey] = result
+        synchronized(requestLock) {
+            check(initialized.isCompleted && !closing.get()) { "音源脚本尚未就绪" }
+            scriptRequests[requestKey] = result
+        }
         val payload = buildJsonObject {
             put("requestKey", requestKey)
             put("data", LxProtocol.requestPayload(source, quality, song))
         }.toString()
         handler.post {
-            if (!closing.get()) callJs("request", payload)
+            if (!closing.get() && scriptRequests.containsKey(requestKey)) callJs("request", payload)
         }
         return try {
             withTimeoutOrNull(requestTimeoutMs) { result.await() }
-                ?: run {
-                    close()
-                    throw IllegalStateException("脚本取流超时")
-                }
+                ?: throw IllegalStateException("脚本取流超时")
         } finally {
-            scriptRequests.remove(requestKey)
+            synchronized(requestLock) {
+                // JS 的异步 HTTP 请求没有单曲归属。只有这一路已无其它请求时才能关引擎。
+                val unfinished = scriptRequests.remove(requestKey) != null
+                if (unfinished && scriptRequests.isEmpty()) close()
+            }
         }
     }
 

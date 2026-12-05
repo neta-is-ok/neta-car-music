@@ -223,15 +223,47 @@ fun MyMusicApp(model: MusicViewModel) {
         }
     }
 
-    fun openSettings(route: String) {
-        // 设置子页归到设置 Tab，避免切回原入口时恢复出设置页面。
-        openTab(TopTab.Settings.route)
-        if (route != TopTab.Settings.route) {
+    val pendingSettings = remember { mutableStateOf<Pair<androidx.navigation.NavBackStackEntry?, String>?>(null) }
+    val visibleEntries by nav.visibleEntries.collectAsState()
+
+    fun navigateSettings(route: String) {
+        val root = TopTab.Settings.route
+        val current = nav.currentDestination?.route
+        if (current == route) return
+        if (route == root || current?.substringBefore('/') != root) {
+            openTab(root)
+            if (route != root) pendingSettings.value = nav.currentBackStackEntry to route
+        } else {
             nav.navigate(route) { launchSingleTop = true }
         }
     }
 
-    val app = remember(nav, model, actions) { AppNav(nav, model, actions, ::openTab, ::openSettings) }
+    fun openSettings(route: String) {
+        if (nav.visibleEntries.value.size > 1) {
+            pendingSettings.value = nav.currentBackStackEntry to route
+        } else {
+            pendingSettings.value = null
+            navigateSettings(route)
+        }
+    }
+
+    LaunchedEffect(visibleEntries.size, pendingSettings.value) {
+        if (visibleEntries.size > 1) return@LaunchedEffect
+        val (origin, route) = pendingSettings.value ?: return@LaunchedEffect
+        pendingSettings.value = null
+        if (nav.currentBackStackEntry == origin) navigateSettings(route)
+    }
+
+    fun selectTopTab(tab: String) {
+        if (tab == TopTab.Settings.route) {
+            openSettings(tab)
+        } else {
+            pendingSettings.value = null
+            openTab(tab)
+        }
+    }
+
+    val app = remember(nav, model, actions) { AppNav(nav, model, actions, ::selectTopTab, ::openSettings) }
 
     // 桌面小组件点进来要去的页面：冷启动和已在前台都从这里走（MainActivity 把 Intent 里的目标交给 ViewModel）
     val widgetTarget by model.widgetTarget.collectAsState()
@@ -454,7 +486,7 @@ fun MyMusicApp(model: MusicViewModel) {
                     TvNavRail(
                         selected = selectedTab,
                         current = state.current,
-                        onSelect = ::openTab,
+                        onSelect = ::selectTopTab,
                         onSettings = { openSettings("settings") },
                         onOpenNowPlaying = actions::openNowPlaying,
                     )
@@ -467,7 +499,7 @@ fun MyMusicApp(model: MusicViewModel) {
                         val context = LocalContext.current
                         HomeTopBar(
                             selected = selectedTab,
-                            onSelect = ::openTab,
+                            onSelect = ::selectTopTab,
                             onSettings = { openSettings("settings") },
                             // 离开只是把界面收回后台，音乐照常播（电视布局仍按设置里的后台播放走）
                             onLeaveApp = { (context as? Activity)?.moveTaskToBack(true) },

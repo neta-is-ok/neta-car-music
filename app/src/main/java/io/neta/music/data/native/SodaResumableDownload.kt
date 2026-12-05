@@ -1,5 +1,11 @@
 package io.neta.music.data.native
 
+import io.neta.music.data.NetworkIo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -198,7 +204,7 @@ internal class SodaResumableDownloader(
         target: File,
         keyFingerprint: String,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
-    ): SodaDownloadResult {
+    ): SodaDownloadResult = withContext(Dispatchers.IO) {
         val paths = SodaPartPaths(target)
         val record = paths.trustedRecord(keyFingerprint)
         var offset = record?.writtenBytes ?: 0L
@@ -218,7 +224,8 @@ internal class SodaResumableDownloader(
                     paths.discard()
                     offset = 0L
                     totalLen = 0L
-                    transferred += pump(response, paths.part, append = false, onProgress)
+                    val expected = range?.total ?: response.body?.contentLength() ?: 0L
+                    transferred += pump(response, paths, append = false, expected, keyFingerprint, onProgress)
                     totalLen = range?.total ?: transferred
                     paths.writeMeta(totalLen, transferred, keyFingerprint)
                     offset = transferred
@@ -226,7 +233,7 @@ internal class SodaResumableDownloader(
                     done = true
                 }
                 SodaResumeAction.Append -> {
-                    val written = pump(response, paths.part, append = true, onProgress)
+                    val written = pump(response, paths, append = true, range?.total ?: totalLen, keyFingerprint, onProgress)
                     transferred += written
                     totalLen = range?.total ?: totalLen
                     paths.writeMeta(totalLen, offset + written, keyFingerprint)
@@ -234,26 +241,31 @@ internal class SodaResumableDownloader(
                     done = totalLen in 1..offset
                 }
                 SodaResumeAction.Refetch -> {
+                    response.close()
                     // 服务端不认这个偏移：丢掉重来，且这次不带 Range（上游同款）
                     paths.discard()
                     offset = 0L
                     totalLen = 0L
                     val again = fetchRange(url, 0L, withRange = false)
                     status = again.code
+                    val againRange = sodaParseContentRange(again.header("Content-Range"))
                     if (again.code != 200 && again.code != 206) {
+                        again.close()
                         throw IOException("soda audio download failed: HTTP $status")
                     }
-                    val written = pump(again, paths.part, append = false, onProgress)
+                    val expected = againRange?.total ?: again.body?.contentLength() ?: 0L
+                    val written = pump(again, paths, append = false, expected, keyFingerprint, onProgress)
                     transferred += written
-                    totalLen = sodaParseContentRange(again.header("Content-Range"))?.total ?: written
+                    totalLen = againRange?.total ?: written
                     paths.writeMeta(totalLen, written, keyFingerprint)
                     offset = written
                     done = true
                 }
                 SodaResumeAction.Complete -> {
+                    response.close()
                     val bytes = paths.part.takeIf { it.isFile }?.readBytes() ?: ByteArray(0)
                     paths.discard()
-                    return SodaDownloadResult(
+                    return@withContext SodaDownloadResult(
                         SodaDownloadReport(
                             resumedFrom = offset,
                             transferred = 0L,
@@ -264,7 +276,10 @@ internal class SodaResumableDownloader(
                         bytes,
                     )
                 }
-                SodaResumeAction.Fail -> throw IOException("soda audio download failed: HTTP $status")
+                SodaResumeAction.Fail -> {
+                    response.close()
+                    throw IOException("soda audio download failed: HTTP $status")
+                }
             }
         }
 
@@ -274,7 +289,7 @@ internal class SodaResumableDownloader(
             throw IOException("soda audio download incomplete: ${bytes.size}/$totalLen")
         }
         paths.discard()
-        return SodaDownloadResult(
+        SodaDownloadResult(
             SodaDownloadReport(
                 resumedFrom = if (transferred > 0) offset - transferred else 0L,
                 transferred = transferred,
@@ -292,44 +307,60 @@ internal class SodaResumableDownloader(
         if (withRange) builder.header("Range", "bytes=$offset-")
         val call = client.newCall(builder.build())
         return suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { runCatching { call.cancel() } }
+            continuation.invokeOnCancellation { NetworkIo.cancel(call) }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (continuation.isActive) continuation.resumeWithException(e)
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    if (continuation.isActive) continuation.resume(response)
+                    continuation.resume(response) { _, unconsumed, _ -> NetworkIo.close(unconsumed) }
                 }
             })
         }
     }
 
     /** 把响应体写进 `.part`；返回写入字节数。响应体由本方法关闭。 */
-    private fun pump(
+    private suspend fun pump(
         response: Response,
-        part: File,
+        paths: SodaPartPaths,
         append: Boolean,
+        expectedTotal: Long,
+        keyFingerprint: String,
         onProgress: (Long, Long) -> Unit,
     ): Long = response.use { raw ->
         val source = raw.body ?: throw IOException("soda audio download failed: empty body")
+        val part = paths.part
         part.parentFile?.mkdirs()
         RandomAccessFile(part, "rw").use { file ->
             if (!append) file.setLength(0L)
             file.seek(if (append) file.length() else 0L)
             val buffer = ByteArray(CHUNK)
             var written = 0L
-            source.byteStream().use { input ->
+            val input = source.byteStream()
+            try {
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val read = input.read(buffer)
                     if (read <= 0) break
                     file.write(buffer, 0, read)
                     written += read
                     onProgress(file.length(), written)
                 }
+                currentCoroutineContext().ensureActive()
+                file.fd.sync()
+                written
+            } catch (error: Exception) {
+                // 保留实际落盘且可按原密钥续传的部分，避免取消后旧记录和文件长度不符。
+                runCatching {
+                    val length = file.length()
+                    if (length in 1..expectedTotal) {
+                        file.fd.sync()
+                        paths.writeMeta(expectedTotal, length, keyFingerprint)
+                    }
+                }
+                throw error
             }
-            file.fd.sync()
-            written
         }
     }
 

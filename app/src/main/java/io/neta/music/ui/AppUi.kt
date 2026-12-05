@@ -157,6 +157,7 @@ class MusicActions(private val model: MusicViewModel) {
 
     fun setSearchQuery(value: String) = model.setSearchQuery(value)
     fun submitSearch(value: String) = model.submitSearch(value)
+    internal suspend fun searchOwnPlaylists(value: String) = model.searchOwnPlaylists(value)
     fun setSearchKind(kind: SearchKind) = model.setSearchKind(kind)
     fun clearSearch() = model.clearSearch()
     fun removeHistory(query: String) = model.removeSearchHistory(query)

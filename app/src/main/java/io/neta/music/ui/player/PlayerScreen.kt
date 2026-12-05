@@ -47,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -239,7 +240,11 @@ fun PlayerScreen(
 
     val source = state.currentSource
     val sourceProvider = source?.providerName
-    val sourceDetail = source?.qualityLabel?.takeUnless { it == "音质未知" }.orEmpty()
+    val actualAudio by io.neta.music.playback.PlaybackAudioStatus.current.collectAsState()
+    val sourceDetail = actualAudio
+        ?.takeIf { it.songKey == song.key && it.url == song.url }
+        ?.let { "${((it.bitrate.toLong() + 500L) / 1000L).coerceAtLeast(1L)} kbps" }
+        .orEmpty()
     val playbackMode = modeLabel(state.aggregation.playbackMode)
     val onSkip: (Int) -> Unit = { direction -> actions.transport(if (direction > 0) "next" else "previous") }
     // 电视全屏歌词页的快退快进：直播没有进度可拖，按了也不提示

@@ -51,14 +51,14 @@ private fun SettingsRoute(app: AppNav, section: SettingsSection?) {
         }
         section == null -> SettingsHomeScreen(
             overview = rememberSettingsOverview(app, cacheTick),
-            onOpen = { app.nav.navigate(it.route) { launchSingleTop = true } },
+            onOpen = { app.openSettings(it.route) },
         )
         else -> SectionContent(
             app = app,
             section = section,
             embedded = false,
             onBack = app::back,
-            onOpen = { app.nav.navigate(it.route) { launchSingleTop = true } },
+            onOpen = { app.openSettings(it.route) },
             onCacheCleared = { cacheTick++ },
         )
     }

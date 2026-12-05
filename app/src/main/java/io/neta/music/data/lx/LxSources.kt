@@ -1,18 +1,28 @@
 package io.neta.music.data.lx
 
 import android.content.Context
+import android.os.SystemClock
 import io.neta.music.data.CdnMirrors
 import io.neta.music.data.Song
 import io.neta.music.data.native.PlayableStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -27,6 +37,14 @@ import java.util.concurrent.atomic.AtomicLong
 
 object LxSources : LxPlayback {
     private data class EngineEntry(val hash: String, val engine: LxScriptEngine)
+    private data class AttemptKey(val songKey: String, val scriptId: String, val scriptHash: String, val quality: String)
+    private data class AttemptResult(val scriptId: String, val playback: LxPlaybackResult?)
+
+    private const val HEAD_START_MS = 1_500L
+    private const val ATTEMPT_TIMEOUT_MS = 15_000L
+    private const val RETRY_AFTER_MS = 60_000L
+    private const val MAX_ACTIVE_ATTEMPTS = 2
+    private const val MAX_RECENT_FAILURES = 128
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -40,6 +58,7 @@ object LxSources : LxPlayback {
     private val configurationGeneration = AtomicLong(0)
     private val failedLock = Any()
     private val failedScripts = LinkedHashMap<String, MutableSet<String>>()
+    private val recentFailures = LinkedHashMap<AttemptKey, Long>()
     private val mirrors by lazy { appContext?.let { CdnMirrors.load(it) }.orEmpty() }
 
     @Volatile
@@ -71,22 +90,86 @@ object LxSources : LxPlayback {
     override suspend fun resolve(song: Song, quality: String): PlayableStream? =
         resolve(listOf(song), quality)?.stream
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun resolve(songs: List<Song>, quality: String): LxPlaybackResult? {
         val sourceStore = store ?: return null
-        val failures = synchronized(failedLock) { failedScripts.mapValues { it.value.toSet() } }
+        val generation = configurationGeneration.get()
+        fun keyFor(record: LxSourceRecord, songKey: String) = AttemptKey(songKey, record.id, record.scriptHash, quality)
+        val (failures, suppressed) = synchronized(failedLock) {
+            val now = SystemClock.elapsedRealtime()
+            recentFailures.values.removeAll { it <= now }
+            failedScripts.mapValues { it.value.toSet() } to recentFailures.keys.toSet()
+        }
         val attempts = orderedLxAttempts(sourceStore.records.value, songs) { songKey, recordId ->
             failures[songKey]?.contains(recordId) == true
-        }
-        for ((record, song) in attempts) {
+        }.filterNot { (record, song) -> keyFor(record, song.key) in suppressed }.toMutableList()
+        if (attempts.isEmpty()) return null
+
+        return coroutineScope {
+            val jobs = mutableListOf<Job>()
+            val results = Channel<AttemptResult>(Channel.UNLIMITED)
+            val activeScripts = mutableSetOf<String>()
+            var lastStartedAt = 0L
+
+            fun start(attemptIndex: Int) {
+                val (record, song) = attempts.removeAt(attemptIndex)
+                activeScripts += record.id
+                lastStartedAt = SystemClock.elapsedRealtime()
+                jobs += launch {
+                    val playback = withTimeoutOrNull(ATTEMPT_TIMEOUT_MS) {
+                        try {
+                            LxPlaybackResult(song, resolveFrom(record, song, quality).stream)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    ensureActive()
+                    if (playback == null) synchronized(failedLock) {
+                        if (configurationGeneration.get() == generation) {
+                            recentFailures[keyFor(record, song.key)] = SystemClock.elapsedRealtime() + RETRY_AFTER_MS
+                            while (recentFailures.size > MAX_RECENT_FAILURES) {
+                                recentFailures.remove(recentFailures.keys.first())
+                            }
+                        }
+                    }
+                    results.send(AttemptResult(record.id, playback))
+                }
+            }
+
             try {
-                return LxPlaybackResult(song, resolveFrom(record, song, quality).stream)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Throwable) {
-                // 当前脚本无法处理这首歌时，先让它尝试其余匹配歌曲，再进入下一个脚本。
+                start(0)
+                while (activeScripts.isNotEmpty()) {
+                    val nextIndex = attempts.indexOfFirst { (record, _) -> record.id !in activeScripts }
+                    val canStart = nextIndex >= 0 && activeScripts.size < MAX_ACTIVE_ATTEMPTS
+                    val remaining = HEAD_START_MS - (SystemClock.elapsedRealtime() - lastStartedAt)
+                    val result = when {
+                        !canStart -> results.receive()
+                        remaining <= 0 -> results.tryReceive().getOrNull()
+                        else -> select<AttemptResult?> {
+                            results.onReceive { it }
+                            onTimeout(remaining) { null }
+                        }
+                    }
+                    if (result != null) {
+                        activeScripts -= result.scriptId
+                        result.playback?.let {
+                            return@coroutineScope it.takeIf { configurationGeneration.get() == generation }
+                        }
+                    }
+                    if (activeScripts.isEmpty() && attempts.isNotEmpty()) {
+                        start(0)
+                    } else if (result == null && canStart) {
+                        start(nextIndex)
+                    }
+                }
+                null
+            } finally {
+                jobs.forEach { it.cancel() }
+                results.cancel()
             }
         }
-        return null
     }
 
     suspend fun importOnline(url: String): LxSourceRecord {
@@ -297,7 +380,10 @@ object LxSources : LxPlayback {
 
     private fun bumpGeneration() {
         configurationGeneration.incrementAndGet()
-        synchronized(failedLock) { failedScripts.clear() }
+        synchronized(failedLock) {
+            failedScripts.clear()
+            recentFailures.clear()
+        }
     }
 
     /** GitHub 直链在多数车机网络上不可达：先按 cdn-providers.json 线路逐条回退，全部失败再直连兜底一次。 */

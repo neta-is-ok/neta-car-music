@@ -54,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -472,9 +473,14 @@ private fun ColumnScope.ImportPreviewBody(plan: ImportPlan, applying: Boolean, a
     var merge by remember(plan) { mutableStateOf(true) }
     var overridden by remember(plan) { mutableStateOf(emptySet<String>()) }
     var choices by remember(plan) { mutableStateOf(defaultChoices(plan, mergeSameName = true)) }
+    var filter by remember(plan) { mutableStateOf("") }
     val (listCount, songCount) = selectedCount(plan, choices)
-    // 第一行能勾的给默认焦点
-    val firstEnabled = plan.lists.indexOfFirst { it.importable > 0 }.coerceAtLeast(0)
+    val shown = remember(plan, filter) {
+        plan.lists.filter { it.name.contains(filter.trim(), ignoreCase = true) }
+    }
+    val selectable = remember(shown) { shown.filter { it.importable > 0 } }
+    val allShownSelected = selectable.isNotEmpty() && selectable.all { choices[it.sourceId]?.include == true }
+    val firstEnabled = shown.indexOfFirst { it.importable > 0 }
     Column(
         Modifier
             .fillMaxWidth()
@@ -495,17 +501,50 @@ private fun ColumnScope.ImportPreviewBody(plan: ImportPlan, applying: Boolean, a
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.size(12.dp))
+        if (plan.lists.size > 8) {
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                modifier = Modifier.fillMaxWidth().sheetDefaultFocus(tv),
+                label = { Text("搜索歌单名") },
+                singleLine = true,
+                enabled = !applying,
+            )
+        }
+        if (shown.isNotEmpty() || filter.isNotBlank()) {
+            SectionLabel(
+                text = when {
+                    shown.isEmpty() -> "没有匹配的歌单"
+                    filter.isBlank() -> "文件里的 ${shown.size} 个歌单"
+                    else -> "筛出 ${shown.size} / ${plan.lists.size} 个歌单"
+                },
+                trailing = {
+                    TextButton(
+                        onClick = {
+                            choices = choices.toMutableMap().apply {
+                                selectable.forEach { list ->
+                                    val choice = this[list.sourceId] ?: ImportChoice(false, ImportTarget.New)
+                                    this[list.sourceId] = choice.copy(include = !allShownSelected)
+                                }
+                            }
+                        },
+                        enabled = !applying && selectable.isNotEmpty(),
+                        modifier = Modifier.tvFocusRing(RoundedCornerShape(20.dp)),
+                    ) { Text(if (allShownSelected) "全不选" else "全选") }
+                },
+            )
+        }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            plan.lists.forEachIndexed { index, list ->
+            shown.forEachIndexed { index, list ->
                 val choice = choices[list.sourceId] ?: ImportChoice(false, ImportTarget.New)
                 ImportListRow(
                     plan = plan,
                     list = list,
                     choice = choice,
                     index = index,
-                    count = plan.lists.size,
+                    count = shown.size,
                     enabled = !applying,
-                    modifier = if (index == firstEnabled) Modifier.sheetDefaultFocus(tv) else Modifier,
+                    modifier = if (plan.lists.size <= 8 && index == firstEnabled) Modifier.sheetDefaultFocus(tv) else Modifier,
                     onToggle = { choices = choices + (list.sourceId to choice.copy(include = !choice.include)) },
                     onTarget = { target ->
                         choices = choices + (list.sourceId to choice.copy(target = target))

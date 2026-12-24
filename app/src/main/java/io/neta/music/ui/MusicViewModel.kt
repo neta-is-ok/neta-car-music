@@ -62,6 +62,7 @@ import io.neta.music.data.bindingTarget
 import io.neta.music.data.boundDiff
 import io.neta.music.data.CollectionView
 import io.neta.music.data.CoverShapeChoice
+import io.neta.music.data.CrossfadeMode
 import io.neta.music.data.LyricsBackgroundMode
 import io.neta.music.data.RhythmIntensity
 import io.neta.music.data.TabletopTop
@@ -421,13 +422,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _settingsReady = MutableStateFlow(false)
     val settingsReady: StateFlow<Boolean> = _settingsReady.asStateFlow()
     private var controller: MediaController? = null
-    /** 交叉淡化：已经提前解析过的下一首（下标 + 曲目 id），同一首不重复解析。 */
-    private var prefetchIndex = -1
-    private var prefetchKey = ""
-    private var prefetchQueue: List<Song>? = null
-    private var prefetchJob: Job? = null
-    /** 上一次解析的时间：失败后隔几秒再试，别每轮进度都重来一遍。 */
-    private var prefetchAt = 0L
+    private var nextSourcePrefetch: NextSourcePrefetch? = null
     /** 已经交给离线分析的下一首，别每 100ms 重复请求。 */
     private var analysisRequested = ""
     /** 当前这首也要分析：第一首的接法同样需要它。 */
@@ -504,10 +499,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val cookie: String,
         var appending: Boolean = false,
     )
-    private var failoverInProgress = false
-
-    /** 本轮播放里已经试过并失败的平台（按曲目）：换源重试要累积排除，不然会在两个源之间来回切。 */
-    private val failoverExcluded = mutableMapOf<String, MutableSet<String>>()
     private var pendingUpdateInstall = false
     private var installLaunching = false
     private var installPermissionAttempts = 0
@@ -3903,8 +3894,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         player.setMediaItems(queueSongs.mapIndexed { index, song ->
             mediaItem(song, if (index == startAt) playRequestId else "")
         }, startAt, 0)
-        player.prepare()
-        player.play()
+        playerListener.resetQueueRecovery()
         val requestId = base.value.queueId + 1
         base.value = base.value.copy(
             queue = queueSongs,
@@ -3920,6 +3910,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             // 地址到手，加载态收掉
             starting = null,
         )
+        player.prepare()
+        player.play()
         verifyQueueApplied(player, requestId, playRequestId = playRequestId, playTrackId = playableTrack.id)
         rememberCanonical(playableTrack)
         // 队列已经装上了：记“最近播放”这步落库不能被新的点击取消在半路，否则后面的歌词不会加载
@@ -4479,13 +4471,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearQueue() {
         dormant = null
-        prefetchJob?.cancel()
-        prefetchQueue = null
         resolvedSources.clear()
+        playerListener.resetQueueRecovery()
         controller?.clearMediaItems()
         controller?.stop()
         _position.value = 0
-        base.value = base.value.copy(current = null, currentTrack = null, currentSource = null, duration = 0, queue = emptyList(), canonicalQueue = emptyList(), playerOpen = false, posterOpen = false)
+        base.update {
+            it.copy(
+                current = null, currentTrack = null, currentSource = null, duration = 0,
+                queue = emptyList(), canonicalQueue = emptyList(), queueId = it.queueId + 1,
+                playerOpen = false, posterOpen = false,
+            )
+        }
     }
 
     fun openDeepLink() {
@@ -4955,10 +4952,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun formatPosition(position: Long): String =
         String.format(Locale.ROOT, "%02d:%02d", position / 60_000, (position / 1000) % 60)
 
-    private val playerListener = object : Player.Listener {
-        // 队列里还没解析的歌（空地址）的解析任务；同一首只解析一次
+    private val playerListener = PlaybackListener()
+
+    private inner class PlaybackListener : Player.Listener {
+        // 解析和换源任务都属于当前队列；不能用旧队列的下标操作新队列。
         private var resolving: Job? = null
-        private var resolvingIndex = -1
+        private var resolvingTrackId: String? = null
+        private var failoverJob: Job? = null
+
+        /** 本轮换源要累积排除试过的平台，避免在两个源之间来回切。 */
+        private val failoverExcluded = mutableMapOf<String, MutableSet<String>>()
 
         // 连续跳过的放不了的歌数，整个队列都试过一遍就停下；跳过时的提示要留到下一首解析完
         private var unplayableSkips = 0
@@ -4971,6 +4974,30 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         private var liveRetryKey = ""
         private var liveRetryCount = 0
         private var liveRetryAt = 0L
+
+        fun resetQueueRecovery() {
+            nextSourcePrefetch?.result?.cancel()
+            nextSourcePrefetch = null
+            resolving?.cancel()
+            resolving = null
+            resolvingTrackId = null
+            failoverJob?.cancel()
+            failoverJob = null
+            failoverExcluded.clear()
+            unplayableSkips = 0
+            skipNotice = null
+            staleErrorRetried = -1
+            liveRetryCount = 0
+        }
+
+        /** 队列没换、且仍在放这首才接受结果；插歌或挪位后按曲目找回下标。 */
+        private fun currentQueueIndex(player: MediaController, queueId: Int, track: CanonicalTrack, hint: Int): Int? {
+            if (controller !== player || base.value.queueId != queueId) return null
+            val at = queueIndexOf(track, hint)
+            if (at < 0 || player.currentMediaItemIndex != at) return null
+            val song = base.value.queue.getOrNull(at) ?: return null
+            return at.takeIf { song.key == player.currentMediaItem?.mediaId }
+        }
 
         private fun allowLiveRetry(key: String): Boolean {
             val now = SystemClock.elapsedRealtime()
@@ -5039,7 +5066,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 base.value.current?.let { PlayReportHub.userAction(it.source, finishedBy) }
             }
             val index = controller?.currentMediaItemIndex ?: return
-            val song = base.value.queue.getOrNull(index) ?: return
+            val song = base.value.queue.getOrNull(index)?.takeIf { it.key == item?.mediaId } ?: return
             val track = base.value.canonicalQueue.getOrNull(index)
             val source = track?.let { resolvedSources[it.id] } ?: track?.sources?.find { it.song.key == song.key }
             base.value = base.value.copy(currentTrack = track, currentSource = source)
@@ -5060,39 +5087,48 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
          * 所以换上解析出的地址后要重新准备；解析不出来就提示原因并跳到下一首，不停在一首放不了的歌上。
          */
         private fun resolveQueueItem(index: Int, track: CanonicalTrack) {
-            if (resolvingIndex == index && resolving?.isActive == true) return
-            resolvingIndex = index
-            val originalItem = controller?.getMediaItemAt(index)
-            resolving = viewModelScope.launch {
+            val player = controller ?: return
+            val queueId = base.value.queueId
+            if (resolvingTrackId == track.id && resolving?.isActive == true) return
+            resolving?.cancel()
+            resolvingTrackId = track.id
+            // MediaController 设置队列时也会同步回调；等队列状态发布后再处理。
+            resolving = viewModelScope.launch(Dispatchers.Main) {
+                val currentIndex = currentQueueIndex(player, queueId, track, index) ?: return@launch
+                val originalItem = player.currentMediaItem
                 val local = localFileFor(track)
                 if (local != null) {
                     val resolved = local.first.song.copy(url = local.second)
-                    controller?.replaceMediaItem(index, replacementMediaItem(originalItem, resolved))
+                    player.replaceMediaItem(currentIndex, replacementMediaItem(originalItem, resolved))
                     prepareIfStopped()
                     unplayableSkips = 0
                     base.value = base.value.copy(
-                        queue = base.value.queue.mapIndexed { i, queued -> if (i == index) resolved else queued },
+                        queue = base.value.queue.mapIndexed { i, queued -> if (i == currentIndex) resolved else queued },
                         current = resolved,
                         currentSource = local.first,
                         playbackNotice = skipNotice.orEmpty(),
                     )
                     skipNotice = null
                     remember("history", historySong(resolved))
-                    loadLyrics(resolved)
+                    if (currentQueueIndex(player, queueId, track, currentIndex) != null) loadLyrics(resolved)
                     return@launch
                 }
-                val pinned = pinnedProviders[track.id]
-                val result = resolvePlayable(track, pinned)
+                val lookup = nextSourceLookup(queueId, track)
+                val began = SystemClock.elapsedRealtime()
+                val prepared = awaitPrefetchedSource(lookup)
+                if (currentQueueIndex(player, queueId, track, currentIndex) == null) return@launch
+                val result = prepared ?: resolvePlayable(track, lookup.pinnedProvider)
+                currentCoroutineContext().ensureActive()
+                val at = currentQueueIndex(player, queueId, track, currentIndex) ?: return@launch
                 val resolution = result.resolution as? Resolution.Ready
+                AppLog.d("Player", "切歌取流「${track.title}」${SystemClock.elapsedRealtime() - began}ms，" +
+                    (resolution?.source?.providerId ?: "无可用音源") + if (prepared != null) "（复用预查）" else "")
                 if (resolution == null) {
-                    skipUnplayable(index, track.title, noSourceMessage(result.track, result.resolution))
+                    skipUnplayable(at, track.title, noSourceMessage(result.track, result.resolution))
                     return@launch
                 }
                 val resolved = resolution.source.song.copy(url = resolution.url)
-                val at = queueIndexOf(track, index)
-                val currentIndex = controller?.currentMediaItemIndex ?: return@launch
-                if (currentIndex != at) return@launch
-                controller?.replaceMediaItem(at, replacementMediaItem(originalItem, resolved))
+                player.replaceMediaItem(at, replacementMediaItem(originalItem, resolved))
                 prepareIfStopped()
                 unplayableSkips = 0
                 base.value = base.value.copy(
@@ -5110,7 +5146,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 skipNotice = null
                 rememberCanonical(result.track)
                 remember("history", historySong(resolved))
-                loadLyrics(resolved)
+                if (currentQueueIndex(player, queueId, track, at) != null) loadLyrics(resolved)
             }
         }
 
@@ -5206,73 +5242,69 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         override fun onPlayerError(error: PlaybackException) {
             // 失败原因必须进日志：DRM 会话这类错误只在 onPlayerError 里露头，UI 提示之外没人看得见。
             // 之前这里一条不打，整曲播放失败时只能看到"整曲就绪"然后每隔 11 秒自动跳下一首。
-            val errorIndex = controller?.currentMediaItemIndex ?: -1
-            val failedItem = controller?.currentMediaItem
+            val player = controller
+            val index = player?.currentMediaItemIndex ?: -1
+            val failedItem = player?.currentMediaItem
             AppLog.e(
                 "Player",
-                "播放错误 ${error.errorCodeName}(${error.errorCode}) 《${base.value.queue.getOrNull(errorIndex)?.name.orEmpty()}》: " +
+                "播放错误 ${error.errorCodeName}(${error.errorCode}) 《${base.value.queue.getOrNull(index)?.name.orEmpty()}》: " +
                     "${error.message?.take(160)} ← ${error.cause?.javaClass?.simpleName}: ${error.cause?.message?.take(120)}",
             )
-            if (failoverInProgress) return
-            val index = controller?.currentMediaItemIndex ?: return
-            val track = base.value.canonicalQueue.getOrNull(index) ?: return
+            if (player == null || failoverJob?.isActive == true) return
+            val state = base.value
+            val track = state.canonicalQueue.getOrNull(index) ?: return
+            val queued = state.queue.getOrNull(index)?.takeIf { it.key == failedItem?.mediaId } ?: return
             // 还没解析的歌在播放器里是空地址，打开 "" 只会报“文件不存在”：这不是音源坏了，不能走换源、把它的音源排除掉。
             // 正在解析就等它（解析完会重新准备）；没在解析（比如停在这首上又按了播放）就重新解析。
             // 解析恰好赶在这个报错之前换好了地址（地址缓存命中）时，报错来自换掉的空地址，重新准备一次即可
-            val queued = base.value.queue.getOrNull(index)
-            if (queued != null && queued.url.isBlank()) {
+            if (queued.url.isBlank()) {
                 resolveQueueItem(index, track)
                 return
             }
-            if (queued != null && queued.url.startsWith("http") && staleErrorRetried != index &&
+            if (queued.url.startsWith("http") && staleErrorRetried != index &&
                 error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
             ) {
                 staleErrorRetried = index
-                controller?.prepare()
+                player.prepare()
                 return
             }
-            val failedSource = base.value.currentSource ?: track.sources.find { it.song.key == base.value.current?.key }
+            val failedSource = state.currentSource ?: track.sources.find { it.song.key == queued.key }
             // 直播断流：别的平台没有这个台，换源没有意义；先按原台重签地址重连，短时间内连不上就停下提示。
             // HLS 清单每十秒重拉一次，网络抖动、清单刷新失败都会走到这里。
             // isLive 依赖 Song.extra；队列被重建过、extra 掉了时按云听的 m3u8 兜底认出来
-            val live = queued?.isLive == true ||
-                (failedSource?.providerId == "yunting" && queued?.ext == "m3u8")
+            val live = queued.isLive || (failedSource?.providerId == "yunting" && queued.ext == "m3u8")
             AppLog.i(
                 "Player",
-                "错误分流：live=$live provider=${failedSource?.providerId ?: "无"} ext=${queued?.ext.orEmpty()}",
+                "错误分流：live=$live provider=${failedSource?.providerId ?: "无"} ext=${queued.ext}",
             )
             if (live) {
-                val song = queued ?: return
-                if (!allowLiveRetry(song.key)) {
+                if (!allowLiveRetry(queued.key)) {
                     PlaybackBroadcast.logPlaybackFailure(failedItem, "直播中断，点播放重新连接")
-                    controller?.pause()
+                    player.pause()
                     base.value = base.value.copy(playbackNotice = "直播中断，点播放重新连接")
                     return
                 }
                 base.value = base.value.copy(playbackNotice = "直播中断，正在重连…")
             }
-            val position = controller?.currentPosition ?: 0L
-            failoverInProgress = true
-            viewModelScope.launch {
+            val queueId = state.queueId
+            val position = player.currentPosition
+            failoverJob = viewModelScope.launch(Dispatchers.Main) {
+                val currentIndex = currentQueueIndex(player, queueId, track, index) ?: return@launch
                 val local = localFileFor(track)
                 // 坏的就是这个本机文件（下载的 file://、本地音乐的 content://）时别再换回它，交给下面换源，免得原地循环
-                if (local != null && local.second != queued?.url) {
-                    val player = controller
-                    if (player != null) {
-                        val resolved = local.first.song.copy(url = local.second)
-                        player.replaceMediaItem(index, replacementMediaItem(failedItem, resolved))
-                        player.seekTo(position)
-                        player.play()
-                        base.value = base.value.copy(
-                            queue = base.value.queue.mapIndexed { i, queued -> if (i == index) resolved else queued },
-                            current = resolved,
-                            currentSource = local.first,
-                            playbackNotice = "",
-                        )
-                        loadLyrics(resolved)
-                        failoverInProgress = false
-                        return@launch
-                    }
+                if (local != null && local.second != queued.url) {
+                    val resolved = local.first.song.copy(url = local.second)
+                    player.replaceMediaItem(currentIndex, replacementMediaItem(failedItem, resolved))
+                    player.seekTo(position)
+                    player.play()
+                    base.value = base.value.copy(
+                        queue = base.value.queue.mapIndexed { i, queued -> if (i == currentIndex) resolved else queued },
+                        current = resolved,
+                        currentSource = local.first,
+                        playbackNotice = "",
+                    )
+                    loadLyrics(resolved)
+                    return@launch
                 }
                 failedSource?.let { resolver.invalidate(it) }
                 // 排除集要跨重试累积：只排除上一次失败的那个源，两个源会互相顶替、来回切个不停
@@ -5294,14 +5326,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     resolvePlayable(track, null, excluded)
                 }
+                currentCoroutineContext().ensureActive()
+                val at = currentQueueIndex(player, queueId, track, currentIndex) ?: return@launch
                 val resolution = result.resolution as? Resolution.Ready
                 if (resolution != null) {
-                    val player = controller
-                    val at = queueIndexOf(track, index)
-                    if (player == null || at < 0) {
-                        failoverInProgress = false
-                        return@launch
-                    }
                     val resolved = resolution.source.song.copy(url = resolution.url)
                     player.replaceMediaItem(at, replacementMediaItem(failedItem, resolved))
                     // 直播没有可续的位置，重连后从直播点接着放
@@ -5329,13 +5357,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     val message = noSourceMessage(result.track, result.resolution)
                     PlaybackBroadcast.logPlaybackFailure(failedItem, message)
                     // 换源也没救回来时不能干停在原曲上：照切歌解析失败的处置跳下一首
-                    // （skipUnplayable 里没有下一首或连跳太多首才暂停留提示）。先放下
-                    // failoverInProgress 再跳，跳过去之后的报错才能正常进来分流。
-                    failoverInProgress = false
-                    skipUnplayable(index, track.title, message)
-                    return@launch
+                    // 先放开换源任务，再跳，下一首的报错才能正常进来分流。
+                    failoverJob = null
+                    skipUnplayable(at, track.title, message)
                 }
-                failoverInProgress = false
             }
         }
 
@@ -5410,7 +5435,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     val bounded = if (duration != C.TIME_UNSET && duration > 0) position.coerceAtMost(duration) else position
                     // 在线 Progressive 流没有 Content-Length 时播放器给不出时长，用歌曲信息里的时长算还差几秒
                     val effectiveDuration = if (duration != C.TIME_UNSET && duration > 0) duration else base.value.duration
-                    if (it.isPlaying) maybePrefetchNextForCrossfade(it, bounded, effectiveDuration)
+                    if (it.isPlaying) maybePrefetchNextSource(it, bounded, effectiveDuration)
                     _position.value = bounded
                     syncNotificationLyrics(bounded)
                     if (duration != C.TIME_UNSET && base.value.duration != duration.coerceAtLeast(0)) {
@@ -5447,21 +5472,56 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 交叉淡化要提前把下一首的地址解析出来：队列里除当前这首以外通常还是空地址，等切过去才解析就来不及叠了。
-     * 只补地址、不动播放器状态；解析失败就这一首放弃，下一首再试。
-     */
-    private fun maybePrefetchNextForCrossfade(player: Player, position: Long, duration: Long) {
-        if (!settingsState.value.crossfadeEnabled) return
-        // 选了不过渡：不用提前解析地址，也不用分析
-        if (settingsState.value.crossfadeMode == io.neta.music.data.CrossfadeMode.None.name) return
-        if (duration == C.TIME_UNSET || duration <= 0) return
-        if (duration - position <= 0) return
-        val queue = base.value.queue
-        // 当前这首也要分析：接法是两首歌一起挑的，只有下一首的结果挑不出切拍。队列里的那份才有地址。
+    private data class NextSourceLookup(
+        val queueId: Int,
+        val trackId: String,
+        val pinnedProvider: String?,
+        val aggregation: AggregationSettings,
+        val quality: String,
+        val cookies: Map<String, String>,
+    )
+
+    private data class NextSourcePrefetch(
+        val lookup: NextSourceLookup,
+        val startedAt: Long,
+        val forTransition: Boolean,
+        val result: Deferred<AutoResolution?>,
+    )
+
+    private fun nextSourceLookup(queueId: Int, track: CanonicalTrack): NextSourceLookup {
+        val prefs = settingsState.value
+        return NextSourceLookup(queueId, track.id, pinnedProviders[track.id], prefs.aggregation, prefs.audioQuality, prefs.cookies)
+    }
+
+    private suspend fun awaitPrefetchedSource(lookup: NextSourceLookup): AutoResolution? {
+        val prefetch = nextSourcePrefetch?.takeIf {
+            it.lookup == lookup && SystemClock.elapsedRealtime() - it.startedAt < NEXT_SOURCE_REUSE_MS
+        } ?: return null
+        val inFlight = prefetch.result.isActive
+        return try {
+            // 正在等的查询如果已试完全部音源，直接采用结论；较早查失败的歌到切歌时可以再试。
+            prefetch.result.await()?.takeIf {
+                nextSourcePrefetch === prefetch && (inFlight || it.resolution is Resolution.Ready)
+            }
+        } catch (_: CancellationException) {
+            // 预查被撤回也能正常起播；如果当前切歌本身已经取消，就不要另起一次请求。
+            currentCoroutineContext().ensureActive()
+            null
+        }
+    }
+
+    /** 普通切歌只提前查地址；过渡才提前把地址交给播放器，并按需分析音频。 */
+    private fun maybePrefetchNextSource(player: MediaController, position: Long, duration: Long) {
+        if (duration == C.TIME_UNSET || duration <= position || player.repeatMode == Player.REPEAT_MODE_ONE) return
+        val prefs = settingsState.value
+        val forTransition = prefs.crossfadeEnabled && prefs.crossfadeMode != CrossfadeMode.None.name
+        val analyze = forTransition && prefs.crossfadeMode == CrossfadeMode.Automix.name
+        if (!forTransition && duration - position > NEXT_SOURCE_AHEAD_MS) return
+        val state = base.value
+        val queue = state.queue
         val currentIndex = player.currentMediaItemIndex
-        val current = queue.getOrNull(currentIndex)
-        if (current != null && current.url.isNotBlank() && current.key != analysisCurrentRequested) {
+        val current = queue.getOrNull(currentIndex)?.takeIf { it.key == player.currentMediaItem?.mediaId } ?: return
+        if (analyze && current.url.isNotBlank() && current.key != analysisCurrentRequested) {
             analysisCurrentRequested = current.key
             app.automixAnalyzer.request(current)
         }
@@ -5470,60 +5530,67 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val song = queue.getOrNull(nextIndex) ?: return
         if (song.url.isNotBlank()) {
             // 切歌前先分析：下一首整个开头放的时候就能拿到，不用等歌尾
-            if (analysisRequested != song.key) {
+            if (analyze && analysisRequested != song.key) {
                 analysisRequested = song.key
                 app.automixAnalyzer.request(song)
             }
             return
         }
-        val canonicalQueue = base.value.canonicalQueue
-        val track = canonicalQueue.getOrNull(nextIndex) ?: return
-        val originalItem = player.getMediaItemAt(nextIndex)
-        val pinnedProvider = pinnedProviders[track.id]
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (prefetchQueue === queue && prefetchIndex == nextIndex && prefetchKey == track.id &&
-            (prefetchJob?.isActive == true || now - prefetchAt < PREFETCH_RETRY_MS)
+        val track = state.canonicalQueue.getOrNull(nextIndex) ?: return
+        val originalItem = player.getMediaItemAt(nextIndex).takeIf { it.mediaId == song.key } ?: return
+        val lookup = nextSourceLookup(state.queueId, track)
+        val now = SystemClock.elapsedRealtime()
+        val previous = nextSourcePrefetch
+        if (previous?.lookup == lookup &&
+            (previous.result.isActive || previous.forTransition == forTransition && now - previous.startedAt < NEXT_SOURCE_REUSE_MS)
         ) return
-        prefetchJob?.cancel()
-        prefetchQueue = queue
-        prefetchIndex = nextIndex
-        prefetchKey = track.id
-        prefetchAt = now
-        AppLog.i("Crossfade", "提前解析下一首 index=$nextIndex ${track.title}")
-        prefetchJob = viewModelScope.launch {
-            val local = localFileFor(track)
-            val resolved: Song
-            val resolvedSource: TrackSource
-            var resolvedTrack = track
-            if (local != null) {
-                resolved = local.first.song.copy(url = local.second)
-                resolvedSource = local.first
-            } else {
-                val result = resolvePlayable(track, pinnedProvider)
-                val ready = result.resolution as? Resolution.Ready ?: return@launch
-                resolved = ready.source.song.copy(url = ready.url)
-                resolvedSource = ready.source
-                resolvedTrack = result.track
+        previous?.result?.cancel()
+        AppLog.d("Player", "预查下一首「${track.title}」")
+        val result = viewModelScope.async(Dispatchers.Main) {
+            val outcome = try {
+                withTimeoutOrNull(NEXT_SOURCE_LOOKUP_MS) {
+                    val local = localFileFor(track)
+                    if (local != null) {
+                        AutoResolution(track, Resolution.Ready(local.first, local.second, isPreview = false), autoMatched = false)
+                    } else {
+                        resolvePlayable(track, lookup.pinnedProvider)
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                null
             }
-            val playerNow = controller ?: return@launch
-            if (playerNow !== player ||
-                playerNow.currentMediaItemIndex != currentIndex ||
-                playerNow.nextMediaItemIndex != nextIndex ||
-                base.value.queue !== queue ||
-                base.value.canonicalQueue !== canonicalQueue ||
-                pinnedProviders[track.id] != pinnedProvider ||
-                nextIndex >= playerNow.mediaItemCount ||
-                playerNow.getMediaItemAt(nextIndex) != originalItem
-            ) return@launch
-            resolvedSources[resolvedTrack.id] = resolvedSource
-            playerNow.replaceMediaItem(nextIndex, replacementMediaItem(originalItem, resolved))
+            currentCoroutineContext().ensureActive()
+            val ready = outcome?.resolution as? Resolution.Ready
+            AppLog.d("Player", "预查下一首「${track.title}」${SystemClock.elapsedRealtime() - now}ms，" +
+                (ready?.source?.providerId ?: "未就绪"))
+            if (nextSourceLookup(base.value.queueId, track) != lookup) return@async null
+            if (ready == null) return@async outcome
+            val latest = settingsState.value
+            if (!latest.crossfadeEnabled || latest.crossfadeMode == CrossfadeMode.None.name ||
+                controller !== player || player.currentMediaItem?.mediaId != current.key ||
+                player.repeatMode == Player.REPEAT_MODE_ONE
+            ) return@async outcome
+            val at = player.nextMediaItemIndex
+            val fresh = base.value
+            if (at !in 0 until player.mediaItemCount || fresh.canonicalQueue.getOrNull(at)?.id != track.id ||
+                fresh.queue.getOrNull(at)?.url?.isBlank() != true || player.getMediaItemAt(at) != originalItem
+            ) return@async outcome
+            val resolved = ready.source.song.copy(url = ready.url)
+            resolvedSources[outcome.track.id] = ready.source
+            player.replaceMediaItem(at, replacementMediaItem(originalItem, resolved))
             base.value = base.value.copy(
-                queue = queue.mapIndexed { i, queued -> if (i == nextIndex) resolved else queued },
-                canonicalQueue = canonicalQueue.mapIndexed { i, queued -> if (i == nextIndex) resolvedTrack else queued },
+                queue = fresh.queue.mapIndexed { i, queued -> if (i == at) resolved else queued },
+                canonicalQueue = fresh.canonicalQueue.mapIndexed { i, queued -> if (i == at) outcome.track else queued },
             )
-            analysisRequested = resolved.key
-            app.automixAnalyzer.request(resolved)
+            if (latest.crossfadeMode == CrossfadeMode.Automix.name) {
+                analysisRequested = resolved.key
+                app.automixAnalyzer.request(resolved)
+            }
+            outcome
         }
+        nextSourcePrefetch = NextSourcePrefetch(lookup, now, forTransition, result)
     }
 
     /** 听歌计时的锚点：歌曲 key 到上次的进度；暂停、切歌时清空，停着的时间不算。 */
@@ -5674,6 +5741,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (controller !== lost) return
         val index = runCatching { lost.currentMediaItemIndex }.getOrDefault(-1)
         lost.removeListener(playerListener)
+        playerListener.resetQueueRecovery()
         controller = null
         connected.value = null
         progressClock = ProgressClock()
@@ -5702,6 +5770,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         interruptedBySystem = false
         autoPauseInFlight = false
         player.removeListener(playerListener)
+        playerListener.resetQueueRecovery()
         controller = null
         connected.value = null
         player.release()
@@ -5737,6 +5806,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyDormant(saved: SavedPlayback) {
+        playerListener.resetQueueRecovery()
         dormant = saved
         val current = saved.current
         saved.cursor.shapeChoice?.let { NowPlayingShape.restore(current.key, it) }
@@ -7875,8 +7945,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         /** 单个 tick 最多认这么多时长：拖进度条刷不出任务进度。 */
         const val LISTEN_DELTA_CAP_MS = 500L
 
-        /** 交叉淡化预解析失败后隔这么久再试。 */
-        const val PREFETCH_RETRY_MS = 4_000L
+        /** 普通切歌只在上一首快结束时预查，避免早早取到的地址过期。 */
+        const val NEXT_SOURCE_AHEAD_MS = 30_000L
+        const val NEXT_SOURCE_LOOKUP_MS = 25_000L
+        const val NEXT_SOURCE_REUSE_MS = 45_000L
 
         /**
          * 账号资料最多试几次、每次隔多久：各平台的用户信息接口偶发超时/风控，

@@ -153,8 +153,8 @@ internal class CrossfadeController(
         }
         val duration = durationOf(player)
         if (duration <= 0L) return
-        val next = player.nextMediaItemIndex
-        if (!player.hasNextMediaItem() || next == C.INDEX_UNSET || next == player.currentMediaItemIndex) return
+        val next = nextAutomaticIndex(player)
+        if (next == C.INDEX_UNSET || next == player.currentMediaItemIndex) return
         val remaining = duration - player.currentPosition
         if (remaining <= 0L) return
 
@@ -268,16 +268,26 @@ internal class CrossfadeController(
     private fun currentTitle(): String =
         primary?.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()
 
+    // nextMediaItemIndex 是手动「下一首」的目标，不受单曲循环限制；自动衔接不能用它盖掉单曲循环。
+    private fun nextAutomaticIndex(player: Player): Int =
+        if (player.repeatMode == Player.REPEAT_MODE_ONE) C.INDEX_UNSET else player.nextMediaItemIndex
+
+    private fun copyPlaybackMode(player: ExoPlayer, next: ExoPlayer) {
+        next.repeatMode = player.repeatMode
+        next.shuffleModeEnabled = player.shuffleModeEnabled
+        val order = (player.shuffleOrder as? QueueShuffleOrder)?.order() ?: return
+        val preparedOrder = next.shuffleOrder as? QueueShuffleOrder
+        if (preparedOrder?.order()?.contentEquals(order) != true) {
+            next.setShuffleOrder(QueueShuffleOrder.of(order))
+        }
+    }
+
     private fun prepare(player: ExoPlayer, index: Int, startPositionMs: Long) {
         val next = createPlayer(secondarySlot)
         val count = player.mediaItemCount
         val items = List(count) { player.getMediaItemAt(it) }
-        next.repeatMode = player.repeatMode
-        next.shuffleModeEnabled = player.shuffleModeEnabled
         next.setMediaItems(items, index, startPositionMs)
-        (player.shuffleOrder as? QueueShuffleOrder)?.let { order ->
-            runCatching { next.setShuffleOrder(QueueShuffleOrder.of(order.order())) }
-        }
+        copyPlaybackMode(player, next)
         next.volume = 0f
         next.playWhenReady = false
         next.addListener(object : Player.Listener {
@@ -365,11 +375,17 @@ internal class CrossfadeController(
     }
 
     private fun promote(next: ExoPlayer) {
-        if (primary == null) return
-        CrossfadeStatus.end()
-        fade?.let { fading ->
-            CrossfadeHandoff.mark(primary?.getMediaItemAt(fading.index)?.mediaId)
+        val player = primary ?: return
+        val fading = fade ?: return
+        val currentIndex = player.currentMediaItemIndex
+        val target = if (currentIndex == fading.index) nextAutomaticIndex(player) else currentIndex
+        if (target != preparedIndex || player.repeatMode == Player.REPEAT_MODE_ONE) {
+            cancel("播放模式改变了下一首")
+            return
         }
+        copyPlaybackMode(player, next)
+        CrossfadeStatus.end()
+        CrossfadeHandoff.mark(player.getMediaItemAt(fading.index).mediaId)
         fade = null
         plan = null
         next.playbackParameters = PlaybackParameters(1f, 1f)
@@ -449,8 +465,28 @@ internal class CrossfadeController(
             }
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-                // 队列一改，预载的那一份就旧了（换地址、插歌、挪位都算）
-                if (secondary != null) cancel("队列变了")
+                if (player !== primary) return
+                val next = secondary ?: return
+                // 开启随机也会报告时间线变化；仅重排随机顺序不等于换了队列。
+                val enablingShuffle = reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED &&
+                    player.shuffleModeEnabled && !next.shuffleModeEnabled
+                val sameQueue = enablingShuffle && player.mediaItemCount == next.mediaItemCount &&
+                    (0 until player.mediaItemCount).all { player.getMediaItemAt(it) == next.getMediaItemAt(it) }
+                if (!sameQueue) cancel("队列变了")
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                val outgoing = primary ?: return
+                if (player !== outgoing || !events.containsAny(
+                        Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED, Player.EVENT_REPEAT_MODE_CHANGED,
+                    )
+                ) return
+                val next = secondary ?: return
+                if (nextAutomaticIndex(outgoing) != preparedIndex) {
+                    cancel("播放模式改变了下一首")
+                } else {
+                    copyPlaybackMode(outgoing, next)
+                }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
